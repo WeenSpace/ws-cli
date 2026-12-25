@@ -8,28 +8,41 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, ExitStatus};
 
+mod agents;
+use agents::AgentCommand;
+
 const CONFIG_SCHEMA_VERSION: u32 = 1;
 const DEFAULT_MAX_MEMORY_MIB: u64 = 1024;
 const WORKSPACE_MANIFEST: &str = "ws.toml";
+const COMPONENT_ACTIONS: &[&str] = &[
+    "install", "version", "check", "deps", "lint", "test", "build", "upgrade", "deploy",
+];
 
 #[derive(Parser)]
 #[command(
     name = "ws",
     version,
-    about = "Manage worker modules and preflight requirements"
+    about = "Manage workspace components and worker modules"
 )]
 struct Cli {
     #[arg(long, global = true, value_name = "PATH")]
     config: Option<PathBuf>,
+    #[arg(long, global = true, value_name = "DIR")]
+    agent_home: Option<PathBuf>,
     #[arg(long, global = true, value_name = "MIB", default_value_t = DEFAULT_MAX_MEMORY_MIB)]
     max_memory_mib: u64,
     #[arg(
+        short = 'w',
         long,
         global = true,
         value_name = "DIR",
-        help = "Workspace root containing ws.toml"
+        help = "Select one workspace root for this command"
     )]
     workspace: Option<PathBuf>,
+    #[arg(long = "workspace-profile", global = true, value_name = "NAME", conflicts_with_all = ["workspace", "all_workspaces"])]
+    profile: Option<String>,
+    #[arg(long, global = true, conflicts_with = "workspace")]
+    all_workspaces: bool,
     #[arg(
         long,
         global = true,
@@ -52,6 +65,13 @@ struct Cli {
 enum Command {
     /// Show CLI usage, commands, options, and help paths.
     Info,
+    /// Initialize a workspace with a starter ws.toml; never overwrites an existing manifest.
+    Init,
+    /// Manage named workspace profiles and the active workspace.
+    Config {
+        #[command(subcommand)]
+        command: ConfigCommand,
+    },
     /// Build or start configured monorepo projects.
     Workspace {
         #[command(subcommand)]
@@ -62,6 +82,21 @@ enum Command {
         #[command(subcommand)]
         command: InfraCommand,
     },
+    /// Run configured component lifecycle, quality, upgrade, or deploy actions.
+    Component {
+        #[command(subcommand)]
+        command: ComponentCommand,
+    },
+    /// Run a component's configured deploy action.
+    Deploy {
+        /// Component name from ws.toml, such as infra, api, frontend, backend, or chart.
+        component: String,
+    },
+    /// Generate, edit, import, validate, and install reusable AI agent profiles.
+    Agent {
+        #[command(subcommand)]
+        command: AgentCommand,
+    },
     #[command(about = "Inspect and configure worker modules")]
     Module {
         /// Inspect and configure worker modules.
@@ -71,6 +106,29 @@ enum Command {
 }
 
 #[derive(Subcommand)]
+enum ConfigCommand {
+    /// Manage saved workspace profiles.
+    Profile {
+        #[command(subcommand)]
+        command: ProfileCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum ProfileCommand {
+    /// List profiles and mark the active profile.
+    List,
+    /// Register a workspace directory under a profile name.
+    Add { name: String, path: PathBuf },
+    /// Set the active workspace profile.
+    Use { name: String },
+    /// Show a profile, or the active profile if no name is given.
+    Show { name: Option<String> },
+    /// Remove a profile and clear it if it is active.
+    Remove { name: String },
+}
+
+#[derive(Clone, Subcommand)]
 enum WorkspaceCommand {
     /// List configured workspace targets and projects.
     List {
@@ -97,7 +155,7 @@ enum WorkspaceCommand {
     },
 }
 
-#[derive(Subcommand)]
+#[derive(Clone, Subcommand)]
 enum InfraCommand {
     /// Show configured Compose, Skaffold, chart, and service paths.
     Info,
@@ -134,6 +192,50 @@ enum InfraCommand {
         #[arg(long, value_name = "CONTEXT")]
         kube_context: Option<String>,
     },
+}
+
+#[derive(Clone, Subcommand)]
+enum ComponentCommand {
+    /// List components and the actions configured for each.
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run one configured action for a component.
+    Run {
+        name: String,
+        #[arg(value_enum)]
+        action: ComponentAction,
+    },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum ComponentAction {
+    Install,
+    Version,
+    Check,
+    Deps,
+    Lint,
+    Test,
+    Build,
+    Upgrade,
+    Deploy,
+}
+
+impl ComponentAction {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Install => "install",
+            Self::Version => "version",
+            Self::Check => "check",
+            Self::Deps => "deps",
+            Self::Lint => "lint",
+            Self::Test => "test",
+            Self::Build => "build",
+            Self::Upgrade => "upgrade",
+            Self::Deploy => "deploy",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
@@ -250,6 +352,10 @@ const MODULES: &[BuiltinModule] = &[
 struct Config {
     schema_version: u32,
     modules: BTreeMap<String, ModuleState>,
+    #[serde(default)]
+    workspace_profiles: BTreeMap<String, WorkspaceProfile>,
+    #[serde(default)]
+    active_profile: Option<String>,
 }
 
 impl Default for Config {
@@ -270,8 +376,15 @@ impl Default for Config {
                     )
                 })
                 .collect(),
+            workspace_profiles: BTreeMap::new(),
+            active_profile: None,
         }
     }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct WorkspaceProfile {
+    path: PathBuf,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -315,6 +428,14 @@ struct WorkspaceManifest {
 #[serde(default)]
 struct WorkspaceSettings {
     targets: BTreeMap<String, Vec<WorkspaceProject>>,
+    components: BTreeMap<String, WorkspaceComponent>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct WorkspaceComponent {
+    path: PathBuf,
+    #[serde(default)]
+    actions: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -363,16 +484,19 @@ impl WorkspaceStore {
         })?;
         let manifest: WorkspaceManifest = toml::from_str(&contents)
             .with_context(|| format!("failed to parse {}", manifest_path.display()))?;
-        let compose_file = resolve_workspace_path(
-            &root,
-            compose_override.unwrap_or_else(|| manifest.infra.compose_file.clone()),
-            "infra.compose_file",
-        )?;
-        let skaffold_file = resolve_workspace_path(
-            &root,
-            skaffold_override.unwrap_or_else(|| manifest.infra.skaffold_file.clone()),
-            "infra.skaffold_file",
-        )?;
+        for (name, component) in &manifest.workspace.components {
+            for action in component.actions.keys() {
+                if !COMPONENT_ACTIONS.contains(&action.as_str()) {
+                    bail!(
+                        "unknown action '{action}' for component '{name}'; supported actions: {}",
+                        COMPONENT_ACTIONS.join(", ")
+                    );
+                }
+            }
+        }
+        let compose_file = compose_override.unwrap_or_else(|| manifest.infra.compose_file.clone());
+        let skaffold_file =
+            skaffold_override.unwrap_or_else(|| manifest.infra.skaffold_file.clone());
         Ok(Self {
             root,
             manifest,
@@ -398,6 +522,18 @@ impl WorkspaceStore {
             &self.root,
             self.manifest.infra.chart_directory.clone(),
             "infra.chart_directory",
+        )
+    }
+
+    fn compose_file(&self) -> Result<PathBuf> {
+        resolve_workspace_path(&self.root, self.compose_file.clone(), "infra.compose_file")
+    }
+
+    fn skaffold_file(&self) -> Result<PathBuf> {
+        resolve_workspace_path(
+            &self.root,
+            self.skaffold_file.clone(),
+            "infra.skaffold_file",
         )
     }
 }
@@ -500,21 +636,402 @@ fn main() {
 }
 
 fn run() -> Result<()> {
-    let cli = Cli::parse();
-    match cli.command {
+    let Cli {
+        config,
+        agent_home,
+        max_memory_mib,
+        workspace,
+        profile,
+        all_workspaces,
+        compose_file,
+        skaffold_file,
+        command,
+    } = Cli::parse();
+    match command {
         Command::Info => print_cli_info()?,
+        Command::Init => {
+            if all_workspaces {
+                bail!("`ws init` operates on one workspace; omit --all-workspaces");
+            }
+            let root = match (workspace, profile) {
+                (Some(workspace), None) => workspace,
+                (workspace, profile) => {
+                    let config_store = ConfigStore::load(config)?;
+                    selected_workspace(&config_store, workspace, profile, false)?
+                }
+            };
+            init_workspace(&root)?;
+        }
+        Command::Config { command } => {
+            reject_workspace_selection(workspace, profile, all_workspaces)?;
+            let mut store = ConfigStore::load(config)?;
+            run_config(&mut store, command)?;
+        }
+        Command::Workspace {
+            command: WorkspaceCommand::List { json: true },
+        } => {
+            let config_store = ConfigStore::load(config)?;
+            let workspaces = select_workspaces(&config_store, workspace, profile, all_workspaces)?;
+            list_json_for_workspaces(
+                &workspaces,
+                compose_file.as_ref(),
+                skaffold_file.as_ref(),
+                |store| Ok(serde_json::Value::Array(workspace_items(store))),
+            )?;
+        }
         Command::Workspace { command } => {
-            let store = WorkspaceStore::load(cli.workspace, cli.compose_file, cli.skaffold_file)?;
-            run_workspace(&store, command)?;
+            let config_store = ConfigStore::load(config)?;
+            let workspaces = select_workspaces(&config_store, workspace, profile, all_workspaces)?;
+            run_for_workspaces(
+                &workspaces,
+                compose_file.as_ref(),
+                skaffold_file.as_ref(),
+                |store| run_workspace(store, command.clone()),
+            )?;
         }
         Command::Infra { command } => {
-            let store = WorkspaceStore::load(cli.workspace, cli.compose_file, cli.skaffold_file)?;
-            run_infra(&store, command)?;
+            let config_store = ConfigStore::load(config)?;
+            let workspaces = select_workspaces(&config_store, workspace, profile, all_workspaces)?;
+            run_for_workspaces(
+                &workspaces,
+                compose_file.as_ref(),
+                skaffold_file.as_ref(),
+                |store| run_infra(store, command.clone()),
+            )?;
+        }
+        Command::Component {
+            command: ComponentCommand::List { json: true },
+        } => {
+            let config_store = ConfigStore::load(config)?;
+            let workspaces = select_workspaces(&config_store, workspace, profile, all_workspaces)?;
+            list_json_for_workspaces(
+                &workspaces,
+                compose_file.as_ref(),
+                skaffold_file.as_ref(),
+                component_items,
+            )?;
+        }
+        Command::Component { command } => {
+            let config_store = ConfigStore::load(config)?;
+            let workspaces = select_workspaces(&config_store, workspace, profile, all_workspaces)?;
+            run_for_workspaces(
+                &workspaces,
+                compose_file.as_ref(),
+                skaffold_file.as_ref(),
+                |store| run_component_command(store, command.clone()),
+            )?;
+        }
+        Command::Deploy { component } => {
+            let config_store = ConfigStore::load(config)?;
+            let workspaces = select_workspaces(&config_store, workspace, profile, all_workspaces)?;
+            run_for_workspaces(
+                &workspaces,
+                compose_file.as_ref(),
+                skaffold_file.as_ref(),
+                |store| run_component(store, &component, ComponentAction::Deploy),
+            )?;
+        }
+        Command::Agent { command } => {
+            let catalog = agent_home.unwrap_or_else(agents::default_catalog_path);
+            if matches!(&command, AgentCommand::Copy { .. }) {
+                let config_store = ConfigStore::load(config)?;
+                let workspaces =
+                    select_workspaces(&config_store, workspace, profile, all_workspaces)?;
+                run_for_workspace_paths(&workspaces, |root| {
+                    agents::copy_to_workspace(&catalog, &command, root)
+                })?;
+            } else {
+                reject_workspace_selection(workspace, profile, all_workspaces)?;
+                agents::run_catalog(&catalog, command)?;
+            }
         }
         Command::Module { command } => {
-            let mut store = ConfigStore::load(cli.config)?;
-            run_module(&mut store, command, cli.max_memory_mib)?;
+            reject_workspace_selection(workspace, profile, all_workspaces)?;
+            let mut store = ConfigStore::load(config)?;
+            run_module(&mut store, command, max_memory_mib)?;
         }
+    }
+    Ok(())
+}
+
+fn init_workspace(path: &Path) -> Result<()> {
+    init_workspace_from_template(path, &default_workspace_template_path())
+}
+
+fn init_workspace_from_template(path: &Path, template_path: &Path) -> Result<()> {
+    fs::create_dir_all(path)
+        .with_context(|| format!("failed to create workspace directory {}", path.display()))?;
+    let root = path
+        .canonicalize()
+        .with_context(|| format!("failed to resolve workspace directory {}", path.display()))?;
+    let manifest_path = root.join(WORKSPACE_MANIFEST);
+    let template = workspace_manifest_template_from(template_path)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(&root).with_context(|| {
+        format!(
+            "failed to create a temporary manifest in {}",
+            root.display()
+        )
+    })?;
+    temporary
+        .write_all(&template)
+        .context("failed to write workspace manifest template")?;
+    temporary
+        .persist_noclobber(&manifest_path)
+        .map_err(|error| error.error)
+        .with_context(|| {
+            format!(
+                "failed to create {}; it may already exist",
+                manifest_path.display()
+            )
+        })?;
+    println!("Initialized workspace at {}", manifest_path.display());
+    Ok(())
+}
+
+fn workspace_manifest_template_from(path: &Path) -> Result<Vec<u8>> {
+    match fs::read(path) {
+        Ok(contents) => Ok(contents),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(include_bytes!("../templates/ws.toml").to_vec())
+        }
+        Err(error) => Err(error)
+            .with_context(|| format!("failed to read workspace template {}", path.display())),
+    }
+}
+
+fn run_config(store: &mut ConfigStore, command: ConfigCommand) -> Result<()> {
+    match command {
+        ConfigCommand::Profile { command } => match command {
+            ProfileCommand::List => {
+                if store.config.workspace_profiles.is_empty() {
+                    println!("No workspace profiles configured.");
+                } else {
+                    println!("{:<20} {:<8} WORKSPACE", "PROFILE", "ACTIVE");
+                    for (name, profile) in &store.config.workspace_profiles {
+                        println!(
+                            "{:<20} {:<8} {}",
+                            name,
+                            if store.config.active_profile.as_deref() == Some(name) {
+                                "*"
+                            } else {
+                                ""
+                            },
+                            profile.path.display()
+                        );
+                    }
+                }
+            }
+            ProfileCommand::Add { name, path } => {
+                validate_profile_name(&name)?;
+                if store.config.workspace_profiles.contains_key(&name) {
+                    bail!("workspace profile '{name}' already exists");
+                }
+                let path = path.canonicalize().with_context(|| {
+                    format!("workspace directory {} does not exist", path.display())
+                })?;
+                if !path.is_dir() {
+                    bail!(
+                        "workspace profile path is not a directory: {}",
+                        path.display()
+                    );
+                }
+                store
+                    .config
+                    .workspace_profiles
+                    .insert(name.clone(), WorkspaceProfile { path: path.clone() });
+                store.save()?;
+                println!("Added workspace profile '{name}' at {}", path.display());
+            }
+            ProfileCommand::Use { name } => {
+                if !store.config.workspace_profiles.contains_key(&name) {
+                    bail!("unknown workspace profile '{name}'");
+                }
+                store.config.active_profile = Some(name.clone());
+                store.save()?;
+                println!("Active workspace profile: {name}");
+            }
+            ProfileCommand::Show { name } => {
+                let name = name
+                    .or_else(|| store.config.active_profile.clone())
+                    .context("no active profile; choose one with `ws config profile use`")?;
+                let profile = store
+                    .config
+                    .workspace_profiles
+                    .get(&name)
+                    .with_context(|| format!("unknown workspace profile '{name}'"))?;
+                println!("Profile: {name}");
+                println!("Workspace: {}", profile.path.display());
+                if store.config.active_profile.as_deref() == Some(&name) {
+                    println!("Active: yes");
+                }
+            }
+            ProfileCommand::Remove { name } => {
+                if store.config.workspace_profiles.remove(&name).is_none() {
+                    bail!("unknown workspace profile '{name}'");
+                }
+                if store.config.active_profile.as_deref() == Some(&name) {
+                    store.config.active_profile = None;
+                }
+                store.save()?;
+                println!("Removed workspace profile '{name}'.");
+            }
+        },
+    }
+    Ok(())
+}
+
+fn validate_profile_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-'))
+    {
+        bail!("profile names may contain only ASCII letters, digits, '_' and '-'");
+    }
+    Ok(())
+}
+
+fn list_json_for_workspaces(
+    workspaces: &[PathBuf],
+    compose_override: Option<&PathBuf>,
+    skaffold_override: Option<&PathBuf>,
+    mut items_for_workspace: impl FnMut(&WorkspaceStore) -> Result<serde_json::Value>,
+) -> Result<()> {
+    let mut grouped_items = Vec::new();
+    run_for_workspaces(workspaces, compose_override, skaffold_override, |store| {
+        grouped_items.push(serde_json::json!({
+            "workspace": store.root,
+            "items": items_for_workspace(store)?,
+        }));
+        Ok(())
+    })?;
+
+    if grouped_items.len() == 1 {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&grouped_items[0]["items"])?
+        );
+    } else {
+        println!("{}", serde_json::to_string_pretty(&grouped_items)?);
+    }
+    Ok(())
+}
+
+fn select_workspaces(
+    store: &ConfigStore,
+    workspace: Option<PathBuf>,
+    profile: Option<String>,
+    all_workspaces: bool,
+) -> Result<Vec<PathBuf>> {
+    if all_workspaces && (workspace.is_some() || profile.is_some()) {
+        bail!("--all-workspaces cannot be combined with --workspace or --workspace-profile");
+    }
+    if workspace.is_some() && profile.is_some() {
+        bail!("choose either --workspace or --workspace-profile, not both");
+    }
+    if all_workspaces {
+        let mut seen = BTreeSet::new();
+        let workspaces = store
+            .config
+            .workspace_profiles
+            .values()
+            .filter_map(|profile| {
+                if seen.insert(profile.path.clone()) {
+                    Some(profile.path.clone())
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        if workspaces.is_empty() {
+            bail!("no workspace profiles are configured; add one with `ws config profile add`");
+        }
+        return Ok(workspaces);
+    }
+
+    if let Some(workspace) = workspace {
+        return Ok(vec![workspace]);
+    }
+    let profile_name = profile.or_else(|| store.config.active_profile.clone());
+    match profile_name {
+        Some(name) => store
+            .config
+            .workspace_profiles
+            .get(&name)
+            .map(|profile| vec![profile.path.clone()])
+            .with_context(|| format!("unknown workspace profile '{name}'")),
+        None => Ok(Vec::new()),
+    }
+}
+
+fn selected_workspace(
+    store: &ConfigStore,
+    workspace: Option<PathBuf>,
+    profile: Option<String>,
+    all_workspaces: bool,
+) -> Result<PathBuf> {
+    if all_workspaces {
+        bail!("`ws init` operates on one workspace; omit --all-workspaces");
+    }
+    let selected = select_workspaces(store, workspace, profile, false)?;
+    match selected.as_slice() {
+        [workspace] => Ok(workspace.clone()),
+        [] => env::current_dir().context("failed to get current directory"),
+        _ => bail!("expected exactly one selected workspace"),
+    }
+}
+
+fn reject_workspace_selection(
+    workspace: Option<PathBuf>,
+    profile: Option<String>,
+    all_workspaces: bool,
+) -> Result<()> {
+    if workspace.is_some() || profile.is_some() || all_workspaces {
+        bail!("workspace selection options do not apply to this command");
+    }
+    Ok(())
+}
+
+fn run_for_workspaces(
+    workspaces: &[PathBuf],
+    compose_override: Option<&PathBuf>,
+    skaffold_override: Option<&PathBuf>,
+    mut operation: impl FnMut(&WorkspaceStore) -> Result<()>,
+) -> Result<()> {
+    run_for_workspace_paths(workspaces, |root| {
+        let store = WorkspaceStore::load(
+            Some(root.to_path_buf()),
+            compose_override.cloned(),
+            skaffold_override.cloned(),
+        )?;
+        operation(&store)
+    })
+}
+
+fn run_for_workspace_paths(
+    workspaces: &[PathBuf],
+    mut operation: impl FnMut(&Path) -> Result<()>,
+) -> Result<()> {
+    let roots = if workspaces.is_empty() {
+        vec![env::current_dir().context("failed to get current directory")?]
+    } else {
+        workspaces.to_vec()
+    };
+    let total = roots.len();
+    let mut failures = 0;
+
+    for root in roots {
+        if total > 1 {
+            eprintln!("workspace: {}", root.display());
+        }
+        if let Err(error) = operation(&root) {
+            eprintln!("error: workspace {}: {error:#}", root.display());
+            failures += 1;
+        }
+    }
+
+    if failures > 0 {
+        bail!("{failures} of {total} workspace(s) failed");
     }
     Ok(())
 }
@@ -579,8 +1096,11 @@ fn print_cli_info() -> Result<()> {
     );
 
     for (name, title) in [
+        ("config", "Configuration commands"),
+        ("agent", "Agent commands"),
         ("workspace", "Workspace commands"),
         ("infra", "Infrastructure commands"),
+        ("component", "Component commands"),
         ("module", "Module commands"),
     ] {
         if let Some(subcommand) = root.find_subcommand_mut(name) {
@@ -596,6 +1116,88 @@ fn print_cli_info() -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn run_component_command(store: &WorkspaceStore, command: ComponentCommand) -> Result<()> {
+    match command {
+        ComponentCommand::List { json } => list_components(store, json),
+        ComponentCommand::Run { name, action } => run_component(store, &name, action),
+    }
+}
+
+fn list_components(store: &WorkspaceStore, json: bool) -> Result<()> {
+    let components = component_items(store)?;
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&components)?);
+    } else if components.as_array().is_some_and(|items| items.is_empty()) {
+        println!("No components configured in ws.toml.");
+    } else {
+        println!("{:<20} {:<32} ACTIONS", "COMPONENT", "PATH");
+        for (name, component) in &store.manifest.workspace.components {
+            println!(
+                "{:<20} {:<32} {}",
+                name,
+                component.path.display(),
+                display_list(
+                    &component
+                        .actions
+                        .keys()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>()
+                )
+            );
+        }
+    }
+    Ok(())
+}
+
+fn component_items(store: &WorkspaceStore) -> Result<serde_json::Value> {
+    Ok(serde_json::Value::Array(
+        store
+            .manifest
+            .workspace
+            .components
+            .iter()
+            .map(|(name, component)| {
+                serde_json::json!({
+                    "name": name,
+                    "path": component.path,
+                    "actions": component.actions.keys().collect::<Vec<_>>(),
+                })
+            })
+            .collect::<Vec<_>>(),
+    ))
+}
+
+fn run_component(store: &WorkspaceStore, name: &str, action: ComponentAction) -> Result<()> {
+    let component = store
+        .manifest
+        .workspace
+        .components
+        .get(name)
+        .with_context(|| format!("unknown component '{name}'; run `ws component list`"))?;
+    let action_name = action.as_str();
+    let command = component.actions.get(action_name).with_context(|| {
+        format!("component '{name}' has no '{action_name}' action configured in ws.toml")
+    })?;
+    let (program, args) = command
+        .split_first()
+        .filter(|(program, _)| !program.is_empty())
+        .with_context(|| format!("component '{name}' action '{action_name}' command is empty"))?;
+    let cwd = resolve_workspace_path(
+        &store.root,
+        component.path.clone(),
+        &format!("workspace.components.{name}.path"),
+    )?;
+    if !cwd.is_dir() {
+        bail!(
+            "component '{name}' path is not a directory: {}",
+            cwd.display()
+        );
+    }
+    run_process(program, args, &cwd)
+        .with_context(|| format!("{action_name} failed for component '{name}'"))
 }
 
 fn run_workspace(store: &WorkspaceStore, command: WorkspaceCommand) -> Result<()> {
@@ -614,7 +1216,7 @@ fn run_workspace(store: &WorkspaceStore, command: WorkspaceCommand) -> Result<()
                 &[
                     "build".to_owned(),
                     "--filename".to_owned(),
-                    store.skaffold_file.to_string_lossy().into_owned(),
+                    store.skaffold_file()?.to_string_lossy().into_owned(),
                 ],
                 &store.root,
             )
@@ -655,7 +1257,7 @@ fn run_workspace(store: &WorkspaceStore, command: WorkspaceCommand) -> Result<()
                 &[
                     "dev".to_owned(),
                     "--filename".to_owned(),
-                    store.skaffold_file.to_string_lossy().into_owned(),
+                    store.skaffold_file()?.to_string_lossy().into_owned(),
                     "--kube-context".to_owned(),
                     context,
                 ],
@@ -679,23 +1281,7 @@ fn run_workspace(store: &WorkspaceStore, command: WorkspaceCommand) -> Result<()
 }
 
 fn list_workspace(store: &WorkspaceStore, json: bool) -> Result<()> {
-    let targets = store
-        .manifest
-        .workspace
-        .targets
-        .iter()
-        .flat_map(|(target, projects)| {
-            projects.iter().map(move |project| {
-                serde_json::json!({
-                    "target": target,
-                    "project": project.name,
-                    "path": project.path,
-                    "build_configured": !project.build.is_empty(),
-                    "start_configured": !project.start.is_empty(),
-                })
-            })
-        })
-        .collect::<Vec<_>>();
+    let targets = workspace_items(store);
     if json {
         println!("{}", serde_json::to_string_pretty(&targets)?);
     } else {
@@ -723,6 +1309,26 @@ fn list_workspace(store: &WorkspaceStore, json: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn workspace_items(store: &WorkspaceStore) -> Vec<serde_json::Value> {
+    store
+        .manifest
+        .workspace
+        .targets
+        .iter()
+        .flat_map(|(target, projects)| {
+            projects.iter().map(move |project| {
+                serde_json::json!({
+                    "target": target,
+                    "project": project.name,
+                    "path": project.path,
+                    "build_configured": !project.build.is_empty(),
+                    "start_configured": !project.start.is_empty(),
+                })
+            })
+        })
+        .collect::<Vec<_>>()
 }
 
 fn build_target(store: &WorkspaceStore, target: &str, project_name: Option<&str>) -> Result<()> {
@@ -829,8 +1435,8 @@ fn run_infra(store: &WorkspaceStore, command: InfraCommand) -> Result<()> {
     match command {
         InfraCommand::Info => {
             println!("Workspace: {}", store.root.display());
-            println!("Compose file: {}", store.compose_file.display());
-            println!("Skaffold file: {}", store.skaffold_file.display());
+            println!("Compose file: {}", store.compose_file()?.display());
+            println!("Skaffold file: {}", store.skaffold_file()?.display());
             println!("Charts directory: {}", store.chart_directory()?.display());
             println!(
                 "Compose profiles: {}",
@@ -860,7 +1466,7 @@ fn run_infra(store: &WorkspaceStore, command: InfraCommand) -> Result<()> {
             }
             let profiles = selected_profiles(store, profiles)?;
             validate_services(store, &profiles, &services)?;
-            let mut args = compose_args(store, &profiles);
+            let mut args = compose_args(store, &profiles)?;
             args.extend(["up".to_owned(), "-d".to_owned()]);
             args.extend(services);
             run_process("docker", &args, &store.root)
@@ -877,7 +1483,7 @@ fn run_infra(store: &WorkspaceStore, command: InfraCommand) -> Result<()> {
                 &[
                     "dev".to_owned(),
                     "--filename".to_owned(),
-                    store.skaffold_file.to_string_lossy().into_owned(),
+                    store.skaffold_file()?.to_string_lossy().into_owned(),
                     "--kube-context".to_owned(),
                     required_context(kube_context)?,
                 ],
@@ -904,7 +1510,7 @@ fn run_infra(store: &WorkspaceStore, command: InfraCommand) -> Result<()> {
             if services.is_empty() {
                 bail!("no services configured for the selected Compose profiles");
             }
-            let mut args = compose_args(store, &profiles);
+            let mut args = compose_args(store, &profiles)?;
             args.push("stop".to_owned());
             args.extend(services);
             run_process("docker", &args, &store.root)
@@ -925,7 +1531,7 @@ fn run_infra(store: &WorkspaceStore, command: InfraCommand) -> Result<()> {
                 &[
                     "delete".to_owned(),
                     "--filename".to_owned(),
-                    store.skaffold_file.to_string_lossy().into_owned(),
+                    store.skaffold_file()?.to_string_lossy().into_owned(),
                     "--kube-context".to_owned(),
                     required_context(kube_context)?,
                 ],
@@ -941,7 +1547,7 @@ fn run_infra(store: &WorkspaceStore, command: InfraCommand) -> Result<()> {
                 bail!("--kube-context is only valid with --runner skaffold");
             }
             let profiles = selected_profiles(store, profiles)?;
-            let mut args = compose_args(store, &profiles);
+            let mut args = compose_args(store, &profiles)?;
             args.push("ps".to_owned());
             run_process("docker", &args, &store.root)
         }
@@ -1027,17 +1633,17 @@ fn services_for_profiles(store: &WorkspaceStore, profiles: &[String]) -> Vec<Str
     services
 }
 
-fn compose_args(store: &WorkspaceStore, profiles: &[String]) -> Vec<String> {
+fn compose_args(store: &WorkspaceStore, profiles: &[String]) -> Result<Vec<String>> {
     let mut args = vec![
         "compose".to_owned(),
         "--file".to_owned(),
-        store.compose_file.to_string_lossy().into_owned(),
+        store.compose_file()?.to_string_lossy().into_owned(),
     ];
     for profile in profiles {
         args.push("--profile".to_owned());
         args.push(profile.clone());
     }
-    args
+    Ok(args)
 }
 
 fn ensure_skaffold_args_empty(profiles: &[String], services: &[String]) -> Result<()> {
@@ -1537,6 +2143,17 @@ fn default_config_path() -> PathBuf {
     }
 }
 
+fn default_workspace_template_path() -> PathBuf {
+    let home = if cfg!(target_os = "windows") {
+        env::var_os("USERPROFILE").or_else(|| env::var_os("HOME"))
+    } else {
+        env::var_os("HOME")
+    }
+    .map(PathBuf::from)
+    .unwrap_or_else(|| PathBuf::from("."));
+    home.join(".ws").join(".ws.toml")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1550,12 +2167,18 @@ mod tests {
         assert!(root_help.contains("info"));
         assert!(root_help.contains("workspace"));
         assert!(root_help.contains("infra"));
+        assert!(root_help.contains("component"));
+        assert!(root_help.contains("deploy"));
+        assert!(root_help.contains("config"));
+        assert!(root_help.contains("init"));
         assert!(root_help.contains("module"));
         assert!(root_help.contains("--max-memory-mib"));
+        assert!(root_help.contains("-w, --workspace"));
 
         for (name, commands) in [
             ("workspace", &["list", "build", "start"][..]),
             ("infra", &["info", "start", "stop", "status"][..]),
+            ("component", &["list", "run"][..]),
         ] {
             let subcommand = root.find_subcommand_mut(name).unwrap();
             let mut help = Vec::new();
@@ -1575,6 +2198,208 @@ mod tests {
         ] {
             assert!(module_help_text.contains(action));
         }
+        assert_eq!(
+            COMPONENT_ACTIONS,
+            &[
+                "install", "version", "check", "deps", "lint", "test", "build", "upgrade", "deploy"
+            ]
+        );
+    }
+
+    #[test]
+    fn cli_accepts_one_workspace_option_and_component_actions() {
+        let cli =
+            Cli::try_parse_from(["ws", "-w", "workspace-a", "component", "run", "api", "lint"])
+                .unwrap();
+        assert_eq!(cli.workspace, Some(PathBuf::from("workspace-a")));
+        assert!(matches!(
+            cli.command,
+            Command::Component {
+                command: ComponentCommand::Run {
+                    name,
+                    action: ComponentAction::Lint,
+                }
+            } if name == "api"
+        ));
+        assert!(
+            Cli::try_parse_from([
+                "ws",
+                "-w",
+                "workspace-a",
+                "--all-workspaces",
+                "component",
+                "list",
+            ])
+            .is_err()
+        );
+        let cli =
+            Cli::try_parse_from(["ws", "--workspace-profile", "staging", "component", "list"])
+                .unwrap();
+        assert_eq!(cli.profile.as_deref(), Some("staging"));
+    }
+
+    #[test]
+    fn init_creates_a_minimal_manifest_without_overwriting() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("new-workspace");
+        let no_user_template = directory.path().join("missing-template.toml");
+        init_workspace_from_template(&root, &no_user_template).unwrap();
+        let manifest_path = root.join(WORKSPACE_MANIFEST);
+        let contents = fs::read_to_string(&manifest_path).unwrap();
+        let store = WorkspaceStore::load(Some(root.clone()), None, None).unwrap();
+        assert!(store.manifest.workspace.targets.is_empty());
+        assert!(store.manifest.workspace.components.is_empty());
+        assert!(init_workspace(&root).is_err());
+        assert_eq!(fs::read_to_string(manifest_path).unwrap(), contents);
+    }
+
+    #[test]
+    fn init_template_uses_user_seed_and_has_a_bundled_fallback() {
+        let directory = tempfile::tempdir().unwrap();
+        let custom = directory.path().join(".ws/.ws.toml");
+        fs::create_dir_all(custom.parent().unwrap()).unwrap();
+        fs::write(&custom, "[workspace]\n# User defaults\n").unwrap();
+        assert_eq!(
+            workspace_manifest_template_from(&custom).unwrap(),
+            b"[workspace]\n# User defaults\n"
+        );
+        let workspace = directory.path().join("initialized-with-user-template");
+        init_workspace_from_template(&workspace, &custom).unwrap();
+        assert_eq!(
+            fs::read_to_string(workspace.join(WORKSPACE_MANIFEST)).unwrap(),
+            "[workspace]\n# User defaults\n"
+        );
+
+        let missing = directory.path().join("missing.toml");
+        assert_eq!(
+            workspace_manifest_template_from(&missing).unwrap(),
+            include_bytes!("../templates/ws.toml")
+        );
+    }
+
+    #[test]
+    fn workspace_profiles_choose_one_by_default_and_all_only_explicitly() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace_a = directory.path().join("workspace-a");
+        let workspace_b = directory.path().join("workspace-b");
+        fs::create_dir_all(&workspace_a).unwrap();
+        fs::create_dir_all(&workspace_b).unwrap();
+
+        let mut store = ConfigStore::load(Some(directory.path().join("config.toml"))).unwrap();
+        store.config.workspace_profiles.insert(
+            "alpha".to_owned(),
+            WorkspaceProfile {
+                path: workspace_a.clone(),
+            },
+        );
+        store.config.workspace_profiles.insert(
+            "alpha-copy".to_owned(),
+            WorkspaceProfile {
+                path: workspace_a.clone(),
+            },
+        );
+        store.config.workspace_profiles.insert(
+            "beta".to_owned(),
+            WorkspaceProfile {
+                path: workspace_b.clone(),
+            },
+        );
+        store.config.active_profile = Some("alpha".to_owned());
+
+        assert_eq!(
+            select_workspaces(&store, None, None, false).unwrap(),
+            vec![workspace_a.clone()]
+        );
+        assert_eq!(
+            select_workspaces(&store, None, Some("beta".to_owned()), false).unwrap(),
+            vec![workspace_b.clone()]
+        );
+        assert_eq!(
+            select_workspaces(&store, None, None, true).unwrap(),
+            vec![workspace_a, workspace_b]
+        );
+    }
+
+    #[test]
+    fn profile_commands_register_select_and_remove_workspace_profiles() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let mut store = ConfigStore::load(Some(directory.path().join("config.toml"))).unwrap();
+
+        run_config(
+            &mut store,
+            ConfigCommand::Profile {
+                command: ProfileCommand::Add {
+                    name: "dev".to_owned(),
+                    path: workspace.clone(),
+                },
+            },
+        )
+        .unwrap();
+        run_config(
+            &mut store,
+            ConfigCommand::Profile {
+                command: ProfileCommand::Use {
+                    name: "dev".to_owned(),
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(store.config.active_profile.as_deref(), Some("dev"));
+        assert_eq!(
+            select_workspaces(&store, None, None, false).unwrap(),
+            vec![workspace.canonicalize().unwrap()]
+        );
+
+        run_config(
+            &mut store,
+            ConfigCommand::Profile {
+                command: ProfileCommand::Remove {
+                    name: "dev".to_owned(),
+                },
+            },
+        )
+        .unwrap();
+        assert!(store.config.active_profile.is_none());
+        assert!(store.config.workspace_profiles.is_empty());
+    }
+
+    #[test]
+    fn multi_workspace_execution_continues_after_a_failure() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut roots = Vec::new();
+        for name in ["workspace-a", "workspace-b"] {
+            let root = directory.path().join(name);
+            fs::create_dir_all(root.join("charts")).unwrap();
+            fs::write(root.join("compose.yaml"), "services: {}\n").unwrap();
+            fs::write(root.join("skaffold.yaml"), "kind: Config\n").unwrap();
+            fs::write(
+                root.join(WORKSPACE_MANIFEST),
+                r#"
+[infra]
+compose_file = "compose.yaml"
+skaffold_file = "skaffold.yaml"
+chart_directory = "charts"
+"#,
+            )
+            .unwrap();
+            roots.push(root);
+        }
+
+        let mut attempted = Vec::new();
+        let result = run_for_workspaces(&roots, None, None, |store| {
+            attempted.push(store.root.clone());
+            if store.root.ends_with("workspace-a") {
+                bail!("test failure");
+            }
+            Ok(())
+        });
+
+        assert!(result.is_err());
+        assert_eq!(attempted.len(), 2);
+        assert!(attempted[0].ends_with("workspace-a"));
+        assert!(attempted[1].ends_with("workspace-b"));
     }
 
     #[test]
@@ -1582,6 +2407,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
         fs::create_dir_all(root.join("apps/web")).unwrap();
+        fs::create_dir_all(root.join("apps/api")).unwrap();
         fs::create_dir_all(root.join("charts")).unwrap();
         fs::write(root.join("compose.yaml"), "services: {}\n").unwrap();
         fs::write(
@@ -1594,6 +2420,14 @@ mod tests {
             r#"
 [workspace.targets]
 frontend = [{ name = "web", path = "apps/web", build = ["echo", "build"], start = ["echo", "start"] }]
+
+[workspace.components.api]
+path = "apps/api"
+
+[workspace.components.api.actions]
+install = ["cargo", "fetch"]
+version = ["cargo", "--version"]
+lint = ["cargo", "clippy", "--all-targets", "--all-features"]
 
 [infra]
 compose_file = "compose.yaml"
@@ -1611,6 +2445,11 @@ infra = ["postgres", "redis"]
         assert!(store.compose_file.ends_with("compose.yaml"));
         assert!(store.skaffold_file.ends_with("skaffold.yaml"));
         assert_eq!(store.manifest.workspace.targets["frontend"][0].name, "web");
+        assert_eq!(
+            store.manifest.workspace.components["api"].actions["lint"],
+            ["cargo", "clippy", "--all-targets", "--all-features"]
+        );
+        run_component(&store, "api", ComponentAction::Version).unwrap();
         assert_eq!(
             selected_profiles(&store, Vec::new()).unwrap(),
             vec!["infra".to_owned()]
@@ -1689,10 +2528,22 @@ infra = ["postgres", "redis"]
         let path = directory.path().join("config.toml");
         let mut store = ConfigStore::load(Some(path.clone())).unwrap();
         store.state_mut("risk-finding").unwrap().enabled = true;
+        store.config.workspace_profiles.insert(
+            "dev".to_owned(),
+            WorkspaceProfile {
+                path: directory.path().to_path_buf(),
+            },
+        );
+        store.config.active_profile = Some("dev".to_owned());
         store.save().unwrap();
 
         let mut reloaded = ConfigStore::load(Some(path)).unwrap();
         assert!(reloaded.state("risk-finding").unwrap().enabled);
+        assert_eq!(reloaded.config.active_profile.as_deref(), Some("dev"));
+        assert_eq!(
+            reloaded.config.workspace_profiles["dev"].path.as_path(),
+            directory.path()
+        );
         reloaded.state_mut("risk-finding").unwrap().enabled = false;
         reloaded.save().unwrap();
 

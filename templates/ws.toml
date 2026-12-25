@@ -1,0 +1,4 @@
+# Workspace targets and component actions are configured below.
+[workspace]
+# Add project targets under [workspace.targets].
+# Add component actions under [workspace.components.<name>].

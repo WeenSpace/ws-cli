@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="description" content="Install the WeenSpace ws command-line tool.">
+    <title>Install ws | WeenSpace</title>
+    <style>
+      :root { color-scheme: light dark; font: 16px/1.6 system-ui, sans-serif; }
+      body { margin: 0 auto; max-width: 52rem; padding: 3rem 1.25rem; }
+      code, pre { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+      pre { overflow-x: auto; padding: 1rem; border: 1px solid #8886; border-radius: .5rem; }
+      a { color: #58a6ff; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Install <code>ws</code></h1>
+      <p>Install the WeenSpace CLI on Linux, macOS, or Windows. Installers download a
+        published release and verify its SHA-256 checksum before installation.</p>
+      <p>A versioned GitHub Release must be published before installation is available.</p>
+      <p>Installers also seed <code>~/.ws/.ws.toml</code> (or the matching Windows
+        home directory) without overwriting an existing template. <code>ws init</code>
+        uses it to initialize project manifests.</p>
+
+      <h2>Linux and macOS</h2>
+      <pre><code>curl -fsSL https://weenspace.github.io/weenspace-cli/install.sh | sh</code></pre>
+      <p>To pin a release, use
+        <code>curl -fsSL https://weenspace.github.io/weenspace-cli/install.sh | sh -s -- --version v1.2.3</code>.
+        The shell installer defaults to <code>~/.local/bin</code>.</p>
+
+      <h2>Windows PowerShell</h2>
+      <pre><code>$installer = Join-Path $env:TEMP 'ws-install.ps1'
+Invoke-WebRequest 'https://weenspace.github.io/weenspace-cli/install.ps1' -OutFile $installer
+&amp; $installer
+Remove-Item $installer</code></pre>
+      <p>Use <code>&amp; $installer -Version v1.2.3</code> to pin a version.
+        The installer adds its install directory to your user PATH.</p>
+
+      <p><a href="https://github.com/WeenSpace/weenspace-cli/releases">Browse releases</a>
+        · <a href="https://github.com/WeenSpace/weenspace-cli">Source and documentation</a></p>
+    </main>
+  </body>
+</html>

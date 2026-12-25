@@ -15,6 +15,49 @@ cargo build --release
 Builds and tests run on Linux, macOS, and Windows with the latest stable Rust
 toolchain via the GitHub Actions matrix.
 
+## Install prebuilt releases
+
+After a tag matching the Cargo package version (`v*`) is pushed, GitHub Actions
+builds and publishes checksum-verified archives for Linux (x64/ARM64), macOS
+(Intel/Apple silicon), and Windows (x64/ARM64). Installers download the
+matching release binary; they do not require Rust or Cargo on the target
+machine. Linux binaries target glibc and do not currently support Alpine/musl.
+
+Linux and macOS:
+
+```sh
+curl -fsSL https://weenspace.github.io/weenspace-cli/install.sh | sh
+```
+
+Windows PowerShell (download the script first so it can be inspected):
+
+```powershell
+$installer = Join-Path $env:TEMP 'ws-install.ps1'
+Invoke-WebRequest 'https://weenspace.github.io/weenspace-cli/install.ps1' -OutFile $installer
+& $installer
+Remove-Item $installer
+```
+
+Pin a release from the shell with
+`curl -fsSL https://weenspace.github.io/weenspace-cli/install.sh | sh -s -- --version v1.2.3`,
+or pass `-Version v1.2.3` to the PowerShell installer. The shell installer
+installs to `~/.local/bin` by default; PowerShell installs under
+`%LOCALAPPDATA%\Programs\ws` and adds that directory to the user PATH. Open a
+new terminal after installation. Both installers create
+`~/.ws/.ws.toml` (or `%USERPROFILE%\.ws\.ws.toml`) from the workspace starter
+template if it does not already exist. `ws init` uses that template when
+creating a project's `ws.toml`; it preserves existing edits. Workspace
+profiles and module settings remain in the platform's user config file.
+
+To enable the hosted installer page, set **Settings → Pages → Build and
+deployment → Source** to **GitHub Actions** once. The Pages workflow then
+publishes `site/` at
+[`https://weenspace.github.io/weenspace-cli/`](https://weenspace.github.io/weenspace-cli/).
+Create and push a `v*` tag to publish release archives; see
+[`.github/workflows/release.yml`](.github/workflows/release.yml).
+Installer sources: [`site/install.sh`](site/install.sh) and
+[`site/install.ps1`](site/install.ps1).
+
 ## CLI overview
 
 ```sh
@@ -25,17 +68,77 @@ ws <command> <subcommand> --help
 ```
 
 `ws info` prints the CLI usage, global options, command list, and nested
-workspace, infrastructure, and module help in one view.
+configuration, agent, workspace, infrastructure, component, and module help
+in one view.
+See [COMMANDS.md](COMMANDS.md) for the complete command and configuration
+reference.
+
+## Component workflows
+
+Configure install, dependency checks, lint, tests, builds, upgrades, and deploys
+for infrastructure, CI, API, frontend, backend, or chart components in
+`ws.toml`. Commands are explicit argument arrays and run directly without a
+shell:
+
+```sh
+ws component list
+ws component run backend lint
+ws component run frontend upgrade
+ws deploy backend
+ws --all-workspaces component run chart build
+```
+
+Initialize a workspace with `ws init`, register it with
+`ws config profile add dev ./workspace`, and choose it with
+`ws config profile use dev`. Commands target only that active workspace by
+default; `-w` or `--workspace-profile` selects a one-off workspace. Use
+`--all-workspaces` when a command should run across every registered profile.
+Batch runs are sequential and continue after failures. Each workspace configures
+its own component actions.
+
+## Agent catalog
+
+Create portable Markdown agent profiles in a local catalog, then install them
+into a selected workspace in the format that workspace's AI tool supports:
+
+```sh
+ws agent generate principal-reviewer \
+  --industry software --role "security reviewer"
+ws agent list
+ws agent validate principal-reviewer
+ws agent edit principal-reviewer
+ws -w ./platform agent copy principal-reviewer --target copilot
+```
+
+Import a GitHub directory as reference material, then optionally generate an
+editable agent draft that includes its Markdown files:
+
+```sh
+ws agent import \
+  https://github.com/n8n-io/n8n/tree/master/.agents/review-rules
+ws agent show review-rules
+ws agent generate principal-reviewer --industry software \
+  --role "security reviewer" --from-source review-rules
+```
+
+Imports are preserved as reference files and are never executed. Treat external
+instructions as untrusted and review generated drafts before installing them.
+The catalog is stored in the platform's user data directory; `--agent-home`
+selects another location. Agent generation is local and deterministic and does
+not call a hosted model API. Supported exports include Copilot and Claude agent
+profiles, plus clearly distinguished Cursor/Windsurf rules, Gemini commands,
+Codex project instructions, and portable Markdown. These adapters do not make
+rules or prompt commands behave like delegated agents.
 
 ## Monorepo workspace
 
-Workspace commands load `ws.toml` from the directory passed to `--workspace`
-(or the current directory). Project paths and commands are declared in that
-manifest and executed directly without a shell. The WeenSpace monorepo manifest
-is at the workspace root and configures the frontend, backend, chart, CLI, and
-mobile targets. Skaffold operates on the artifacts and Helm releases defined in
-the configured `skaffold.yaml`; local-only CLI and mobile targets use their
-configured local build commands.
+Workspace commands load `ws.toml` from the selected workspace: `--workspace`,
+`--workspace-profile`, the active profile, or the current directory. Project
+paths and commands are declared in that manifest and executed directly without
+a shell. The WeenSpace monorepo manifest is at the workspace root and configures
+the frontend, backend, chart, CLI, and mobile targets. Skaffold operates on the
+artifacts and Helm releases defined in the configured `skaffold.yaml`;
+local-only CLI and mobile targets use their configured local build commands.
 
 ```sh
 ws --workspace /path/to/weenspace-platform workspace list

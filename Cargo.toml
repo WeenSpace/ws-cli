@@ -3,7 +3,7 @@ name = "ws"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
-description = "Cross-platform module and worker preflight manager"
+description = "Cross-platform workspace and component workflow manager"
 
 [[bin]]
 name = "ws"
