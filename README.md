@@ -26,20 +26,20 @@ machine. Linux binaries target glibc and do not currently support Alpine/musl.
 Linux and macOS:
 
 ```sh
-curl -fsSL https://weenspace.github.io/weenspace-cli/install.sh | sh
+curl -fsSL https://weenspace.github.io/ws-cli/install.sh | sh
 ```
 
 Windows PowerShell (download the script first so it can be inspected):
 
 ```powershell
 $installer = Join-Path $env:TEMP 'ws-install.ps1'
-Invoke-WebRequest 'https://weenspace.github.io/weenspace-cli/install.ps1' -OutFile $installer
+Invoke-WebRequest 'https://weenspace.github.io/ws-cli/install.ps1' -OutFile $installer
 & $installer
 Remove-Item $installer
 ```
 
 Pin a release from the shell with
-`curl -fsSL https://weenspace.github.io/weenspace-cli/install.sh | sh -s -- --version v1.2.3`,
+`curl -fsSL https://weenspace.github.io/ws-cli/install.sh | sh -s -- --version v1.2.3`,
 or pass `-Version v1.2.3` to the PowerShell installer. The shell installer
 installs to `~/.local/bin` by default; PowerShell installs under
 `%LOCALAPPDATA%\Programs\ws` and adds that directory to the user PATH. Open a
@@ -52,7 +52,7 @@ profiles and module settings remain in the platform's user config file.
 To enable the hosted installer page, set **Settings → Pages → Build and
 deployment → Source** to **GitHub Actions** once. The Pages workflow then
 publishes `site/` at
-[`https://weenspace.github.io/weenspace-cli/`](https://weenspace.github.io/weenspace-cli/).
+[`https://weenspace.github.io/ws-cli/`](https://weenspace.github.io/ws-cli/).
 Create and push a `v*` tag to publish release archives; see
 [`.github/workflows/release.yml`](.github/workflows/release.yml).
 Installer sources: [`site/install.sh`](site/install.sh) and

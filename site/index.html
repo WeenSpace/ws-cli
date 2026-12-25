@@ -24,21 +24,21 @@
         uses it to initialize project manifests.</p>
 
       <h2>Linux and macOS</h2>
-      <pre><code>curl -fsSL https://weenspace.github.io/weenspace-cli/install.sh | sh</code></pre>
+      <pre><code>curl -fsSL https://weenspace.github.io/ws-cli/install.sh | sh</code></pre>
       <p>To pin a release, use
-        <code>curl -fsSL https://weenspace.github.io/weenspace-cli/install.sh | sh -s -- --version v1.2.3</code>.
+        <code>curl -fsSL https://weenspace.github.io/ws-cli/install.sh | sh -s -- --version v1.2.3</code>.
         The shell installer defaults to <code>~/.local/bin</code>.</p>
 
       <h2>Windows PowerShell</h2>
       <pre><code>$installer = Join-Path $env:TEMP 'ws-install.ps1'
-Invoke-WebRequest 'https://weenspace.github.io/weenspace-cli/install.ps1' -OutFile $installer
+Invoke-WebRequest 'https://weenspace.github.io/ws-cli/install.ps1' -OutFile $installer
 &amp; $installer
 Remove-Item $installer</code></pre>
       <p>Use <code>&amp; $installer -Version v1.2.3</code> to pin a version.
         The installer adds its install directory to your user PATH.</p>
 
-      <p><a href="https://github.com/WeenSpace/weenspace-cli/releases">Browse releases</a>
-        · <a href="https://github.com/WeenSpace/weenspace-cli">Source and documentation</a></p>
+      <p><a href="https://github.com/WeenSpace/ws-cli/releases">Browse releases</a>
+        · <a href="https://github.com/WeenSpace/ws-cli">Source and documentation</a></p>
     </main>
   </body>
 </html>

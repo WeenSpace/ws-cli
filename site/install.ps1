@@ -4,7 +4,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$repository = "WeenSpace/weenspace-cli"
+$repository = "WeenSpace/ws-cli"
 
 if ($Version -notmatch '^(latest|v?[0-9A-Za-z][0-9A-Za-z._-]*)$') {
     throw "Invalid version '$Version'. Use 'latest' or a release tag such as 'v1.2.3'."
