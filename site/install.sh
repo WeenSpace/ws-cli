@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-REPOSITORY="WeenSpace/weenspace-cli"
+REPOSITORY="WeenSpace/ws-cli"
 VERSION="latest"
 HOME_DIR=${HOME:-}
 INSTALL_DIR=${WS_INSTALL_DIR:-}
