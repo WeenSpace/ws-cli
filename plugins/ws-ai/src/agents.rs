@@ -665,7 +665,7 @@ fn path_to_git(path: &Path) -> Result<String> {
     }
 }
 
-fn copy_directory_contents(source: &Path, destination: &Path) -> Result<()> {
+pub(crate) fn copy_directory_contents(source: &Path, destination: &Path) -> Result<()> {
     let mut entries = fs::read_dir(source)
         .with_context(|| format!("failed to read source directory {}", source.display()))?
         .collect::<std::io::Result<Vec<_>>>()
@@ -914,7 +914,7 @@ fn target_name(target: AgentTarget) -> &'static str {
     }
 }
 
-fn workspace_destination(workspace: &Path, relative: &Path) -> Result<PathBuf> {
+pub(crate) fn workspace_destination(workspace: &Path, relative: &Path) -> Result<PathBuf> {
     if relative.as_os_str().is_empty()
         || relative.is_absolute()
         || relative.components().any(|part| {
@@ -960,7 +960,7 @@ fn prepare_catalog(catalog: &Path) -> Result<PathBuf> {
         .with_context(|| format!("failed to resolve agent catalog {}", catalog.display()))
 }
 
-fn write_new_file(path: &Path, contents: &[u8]) -> Result<()> {
+pub(crate) fn write_new_file(path: &Path, contents: &[u8]) -> Result<()> {
     let parent = path
         .parent()
         .context("output file path has no parent directory")?;
@@ -996,7 +996,7 @@ fn replace_file(path: &Path, contents: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn cleanup_failed_copy(destination: &Path, error: anyhow::Error) -> anyhow::Error {
+pub(crate) fn cleanup_failed_copy(destination: &Path, error: anyhow::Error) -> anyhow::Error {
     match fs::remove_dir_all(destination) {
         Ok(()) => error,
         Err(cleanup) => anyhow::anyhow!(
@@ -1006,7 +1006,7 @@ fn cleanup_failed_copy(destination: &Path, error: anyhow::Error) -> anyhow::Erro
     }
 }
 
-fn validate_name(name: &str) -> Result<()> {
+pub(crate) fn validate_name(name: &str) -> Result<()> {
     if name.is_empty()
         || !name.chars().all(|character| {
             character.is_ascii_lowercase() || character.is_ascii_digit() || character == '-'

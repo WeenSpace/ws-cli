@@ -16,6 +16,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked
       - run: cargo build --release --locked
+      - run: cargo build --locked --bin ws-plugin --features plugin-workspace
+      - run: cargo build --locked --bin ws-plugin --features plugin-infra
+      - run: cargo build --locked --bin ws-plugin --features plugin-skaffold
+      - run: cargo test --locked --manifest-path plugins/ws-ai/Cargo.toml
       - name: Validate shell installer
         if: runner.os != 'Windows'
         run: sh -n site/install.sh

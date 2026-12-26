@@ -1,10 +1,8 @@
 # `ws`
 
-`ws` is a cross-platform Rust CLI for monorepo project workflows, local
-infrastructure, and worker-module preflight. Workspace actions run only the
-commands explicitly configured in `ws.toml`; module metadata checks do not
-execute external discovery tools. Memory values are configuration estimates,
-not runtime process limits.
+`ws` is a cross-platform Rust CLI for workspace, infrastructure, CI tool,
+Skaffold, and Helm workflows. External tool commands run only when configured
+as argument arrays; the CLI does not invoke a shell or infer credentials.
 
 ## Build
 
@@ -45,9 +43,13 @@ installs to `~/.local/bin` by default; PowerShell installs under
 `%LOCALAPPDATA%\Programs\ws` and adds that directory to the user PATH. Open a
 new terminal after installation. Both installers create
 `~/.ws/.ws.toml` (or `%USERPROFILE%\.ws\.ws.toml`) from the workspace starter
-template if it does not already exist. `ws init` uses that template when
-creating a project's `ws.toml`; it preserves existing edits. Workspace
-profiles and module settings remain in the platform's user config file.
+template if it does not already exist. This user file can provide shared
+workspace targets, components, infrastructure, and CI defaults; relative paths
+resolve from each selected workspace root. A workspace's root `ws.toml`
+supplies fallback settings, while same-named global definitions take
+precedence. `ws init` uses the user file as a template when creating a
+project's `ws.toml`; it preserves existing edits. Workspace profiles and
+module settings remain in the platform's user config file.
 
 To enable the hosted installer page, set **Settings → Pages → Build and
 deployment → Source** to **GitHub Actions** once. The Pages workflow then
@@ -68,10 +70,49 @@ ws <command> <subcommand> --help
 ```
 
 `ws info` prints the CLI usage, global options, command list, and nested
-configuration, agent, workspace, infrastructure, component, and module help
-in one view.
+configuration, agent, workspace, infrastructure, CI, Skaffold, chart,
+component, and module help in one view.
 See [COMMANDS.md](COMMANDS.md) for the complete command and configuration
 reference.
+
+## Workspaces and plugins
+
+```sh
+ws config profile add dev ./platform
+ws list --workspace
+ws list -w
+ws list -w ./platform
+ws list plugin
+ws plugin install workspace --latest
+ws plugin install infra --latest
+ws plugin install skaffold --latest
+ws plugin disable infra
+ws plugin enable infra
+ws plugin uninstall infra
+```
+
+The workspace table lists registered names and root folders; passing a
+directory displays that directory without registering it. Plugins are installed
+separately. The commands above require a release containing the matching
+plugin assets; existing releases are not changed automatically. `--version
+<TAG>` selects a specific release instead of `--latest`. External plugins can
+be installed from a public GitHub repository with `--repo OWNER/REPO`. See
+[COMMANDS.md](COMMANDS.md) for the asset contract and trust model.
+
+The separate AI plugin is prepared locally in [plugins/ws-ai/](plugins/ws-ai/)
+for `WeenSpace/ws-ai`. After that repository publishes plugin release assets:
+
+```sh
+ws plugin install ai --latest
+ws ai skill add reviewing ./review-skill
+ws -w ./platform ai skill copy reviewing --target copilot
+ws ai rule add testing ./testing.md
+ws -w ./platform ai rule copy testing --target cursor
+```
+
+The AI plugin supports agents, skills, and rules with tool-specific exports for
+Claude, Codex, Copilot, Gemini, and Cursor. It does not publish itself or
+overwrite existing workspace files.
 
 ## Component workflows
 
@@ -96,8 +137,36 @@ default; `-w` or `--workspace-profile` selects a one-off workspace. Use
 Batch runs are sequential and continue after failures. Each workspace configures
 its own component actions.
 
+## Infrastructure, CI, Skaffold, and charts
+
+Install the `infra` and `skaffold` plugins before using their command groups.
+Configure Compose profiles and CI command mappings in
+`~/.ws/.ws.toml`. The global file can be used across registered workspaces;
+workspace-local `ws.toml` settings are fallbacks. Every command still selects
+one workspace by default, and `--all-workspaces` is explicit:
+
+```sh
+ws --workspace ./platform infra up postgres redis
+ws --workspace ./platform infra status --profile data
+ws --workspace ./platform infra logs rabbitmq --follow
+ws --workspace ./platform ci terraform plan -- -var-file=dev.tfvars
+ws --workspace ./platform ci ansible check
+ws --workspace ./platform ci sonarqube scan
+ws --workspace ./platform skaffold dev --kube-context minikube
+ws --workspace ./platform chart lint
+ws --workspace ./platform chart install platform --kube-context minikube
+```
+
+CI actions are exact argument arrays configured by tool and action; arguments
+after `--` are appended without shell evaluation. Skaffold and Helm operations
+use explicit workspace files and require a Kubernetes context for cluster
+changes. Destructive Skaffold deletion and Helm uninstall require
+`--confirm-delete`. See [COMMANDS.md](COMMANDS.md) for complete configuration
+examples and command details.
+
 ## Agent catalog
 
+Install the AI plugin first. `ws agent ...` is an alias for `ws ai agent ...`.
 Create portable Markdown agent profiles in a local catalog, then install them
 into a selected workspace in the format that workspace's AI tool supports:
 
@@ -132,7 +201,8 @@ rules or prompt commands behave like delegated agents.
 
 ## Monorepo workspace
 
-Workspace commands load `ws.toml` from the selected workspace: `--workspace`,
+Install the `workspace` plugin before using `ws workspace ...`. Workspace
+commands load `ws.toml` from the selected workspace: `--workspace`,
 `--workspace-profile`, the active profile, or the current directory. Project
 paths and commands are declared in that manifest and executed directly without
 a shell. The WeenSpace monorepo manifest is at the workspace root and configures
@@ -141,6 +211,8 @@ artifacts and Helm releases defined in the configured `skaffold.yaml`;
 local-only CLI and mobile targets use their configured local build commands.
 
 ```sh
+ws list --workspace /path/to/weenspace-platform
+ws list -w /path/to/weenspace-platform
 ws --workspace /path/to/weenspace-platform workspace list
 ws --workspace /path/to/weenspace-platform workspace build frontend
 ws --workspace /path/to/weenspace-platform workspace build chart

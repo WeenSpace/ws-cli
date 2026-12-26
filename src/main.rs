@@ -1,19 +1,19 @@
 use anyhow::{Context, Result, bail};
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
+use std::ffi::OsString;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, ExitStatus};
-
-mod agents;
-use agents::AgentCommand;
 
 const CONFIG_SCHEMA_VERSION: u32 = 1;
 const DEFAULT_MAX_MEMORY_MIB: u64 = 1024;
 const WORKSPACE_MANIFEST: &str = "ws.toml";
+const FIRST_PARTY_PLUGIN_REPOSITORY: &str = "WeenSpace/ws-cli";
 const COMPONENT_ACTIONS: &[&str] = &[
     "install", "version", "check", "deps", "lint", "test", "build", "upgrade", "deploy",
 ];
@@ -22,7 +22,7 @@ const COMPONENT_ACTIONS: &[&str] = &[
 #[command(
     name = "ws",
     version,
-    about = "Manage workspace components and worker modules"
+    about = "Manage workspaces, infrastructure, CI tools, and delivery workflows"
 )]
 struct Cli {
     #[arg(long, global = true, value_name = "PATH")]
@@ -36,9 +36,10 @@ struct Cli {
         long,
         global = true,
         value_name = "DIR",
-        help = "Select one workspace root for this command"
+        num_args = 0..=1,
+        help = "Select a workspace root; with `ws list`, omit DIR to list registered workspaces"
     )]
-    workspace: Option<PathBuf>,
+    workspace: Option<Option<PathBuf>>,
     #[arg(long = "workspace-profile", global = true, value_name = "NAME", conflicts_with_all = ["workspace", "all_workspaces"])]
     profile: Option<String>,
     #[arg(long, global = true, conflicts_with = "workspace")]
@@ -61,10 +62,28 @@ struct Cli {
     command: Command,
 }
 
+struct GlobalOptions {
+    config: Option<PathBuf>,
+    agent_home: Option<PathBuf>,
+    max_memory_mib: u64,
+    workspace: Option<PathBuf>,
+    profile: Option<String>,
+    all_workspaces: bool,
+    compose_file: Option<PathBuf>,
+    skaffold_file: Option<PathBuf>,
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Show CLI usage, commands, options, and help paths.
     Info,
+    /// List registered workspaces or installed plugins.
+    List {
+        #[arg(long)]
+        json: bool,
+        #[command(subcommand)]
+        command: Option<ListCommand>,
+    },
     /// Initialize a workspace with a starter ws.toml; never overwrites an existing manifest.
     Init,
     /// Manage named workspace profiles and the active workspace.
@@ -72,15 +91,35 @@ enum Command {
         #[command(subcommand)]
         command: ConfigCommand,
     },
+    /// Install, inspect, enable, disable, and remove plugins.
+    Plugin {
+        #[command(subcommand)]
+        command: PluginCommand,
+    },
     /// Build or start configured monorepo projects.
     Workspace {
         #[command(subcommand)]
         command: WorkspaceCommand,
     },
-    /// Manage local infrastructure or run the Skaffold pipeline.
+    /// Manage Compose-backed infrastructure services.
     Infra {
         #[command(subcommand)]
         command: InfraCommand,
+    },
+    /// Run configured Terraform, Ansible, and SonarQube commands.
+    Ci {
+        #[command(subcommand)]
+        command: CiCommand,
+    },
+    /// Run the configured Skaffold pipeline.
+    Skaffold {
+        #[command(subcommand)]
+        command: SkaffoldCommand,
+    },
+    /// Lint, render, and manage Helm charts.
+    Chart {
+        #[command(subcommand)]
+        command: ChartCommand,
     },
     /// Run configured component lifecycle, quality, upgrade, or deploy actions.
     Component {
@@ -92,10 +131,15 @@ enum Command {
         /// Component name from ws.toml, such as infra, api, frontend, backend, or chart.
         component: String,
     },
-    /// Generate, edit, import, validate, and install reusable AI agent profiles.
+    /// Alias for `ws ai agent` (requires the AI plugin).
+    #[command(disable_help_flag = true)]
     Agent {
-        #[command(subcommand)]
-        command: AgentCommand,
+        #[arg(
+            value_name = "ARG",
+            trailing_var_arg = true,
+            allow_hyphen_values = true
+        )]
+        arguments: Vec<OsString>,
     },
     #[command(about = "Inspect and configure worker modules")]
     Module {
@@ -103,6 +147,47 @@ enum Command {
         #[command(subcommand)]
         command: ModuleCommand,
     },
+    #[command(external_subcommand)]
+    External(Vec<OsString>),
+}
+
+#[derive(Clone, Subcommand)]
+enum ListCommand {
+    /// List installed plugins and their enabled state.
+    Plugin {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Clone, Subcommand)]
+enum PluginCommand {
+    /// List installed plugins and their enabled state.
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Install a platform-compatible plugin release.
+    Install {
+        name: String,
+        #[arg(long = "repo", alias = "from", value_name = "OWNER/REPO")]
+        repository: Option<String>,
+        #[arg(long, conflicts_with = "version", required_unless_present = "version")]
+        latest: bool,
+        #[arg(
+            long,
+            value_name = "VERSION",
+            conflicts_with = "latest",
+            required_unless_present = "latest"
+        )]
+        version: Option<String>,
+    },
+    /// Enable an installed plugin.
+    Enable { name: String },
+    /// Disable an installed plugin without removing it.
+    Disable { name: String },
+    /// Remove an installed plugin.
+    Uninstall { name: String },
 }
 
 #[derive(Subcommand)]
@@ -150,7 +235,7 @@ enum WorkspaceCommand {
         runner: WorkspaceRunner,
         #[arg(long)]
         project: Option<String>,
-        #[arg(long, value_name = "CONTEXT")]
+        #[arg(short = 'c', long, value_name = "CONTEXT")]
         kube_context: Option<String>,
     },
 }
@@ -159,38 +244,167 @@ enum WorkspaceCommand {
 enum InfraCommand {
     /// Show configured Compose, Skaffold, chart, and service paths.
     Info,
-    /// Start Compose services or run the Skaffold development pipeline.
+    /// Start Compose services; `up` is an alias.
+    #[command(visible_alias = "up")]
     Start {
+        #[arg(value_name = "SERVICE", num_args = 0..)]
+        positional_services: Vec<String>,
         #[arg(long, value_enum, default_value_t = InfraRunner::Compose)]
         runner: InfraRunner,
-        #[arg(long = "profile", value_name = "PROFILE")]
+        #[arg(short = 'p', long = "profile", value_name = "PROFILE")]
         profiles: Vec<String>,
-        #[arg(long = "service", value_name = "SERVICE")]
+        #[arg(short = 's', long = "service", value_name = "SERVICE")]
         services: Vec<String>,
-        #[arg(long, value_name = "CONTEXT")]
+        #[arg(short = 'c', long, value_name = "CONTEXT")]
         kube_context: Option<String>,
     },
-    /// Stop selected Compose services or delete the Skaffold deployment.
+    /// Stop selected Compose services without deleting data; `down` is an alias.
+    #[command(visible_alias = "down")]
     Stop {
+        #[arg(value_name = "SERVICE", num_args = 0..)]
+        positional_services: Vec<String>,
         #[arg(long, value_enum, default_value_t = InfraRunner::Compose)]
         runner: InfraRunner,
-        #[arg(long = "profile", value_name = "PROFILE")]
+        #[arg(short = 'p', long = "profile", value_name = "PROFILE")]
         profiles: Vec<String>,
-        #[arg(long = "service", value_name = "SERVICE")]
+        #[arg(short = 's', long = "service", value_name = "SERVICE")]
         services: Vec<String>,
-        #[arg(long, value_name = "CONTEXT")]
+        #[arg(short = 'c', long, value_name = "CONTEXT")]
         kube_context: Option<String>,
         #[arg(long, requires = "kube_context")]
         confirm_delete: bool,
+    },
+    /// Show recent Compose service logs.
+    Logs {
+        #[arg(value_name = "SERVICE", num_args = 0..)]
+        positional_services: Vec<String>,
+        #[arg(short = 's', long = "service", value_name = "SERVICE")]
+        services: Vec<String>,
+        #[arg(short = 'p', long = "profile", value_name = "PROFILE")]
+        profiles: Vec<String>,
+        #[arg(short = 'f', long)]
+        follow: bool,
+        #[arg(short = 'n', long, value_name = "LINES", default_value_t = 100)]
+        tail: u32,
     },
     /// Show Compose services or Kubernetes pod status.
     Status {
         #[arg(long, value_enum, default_value_t = InfraRunner::Compose)]
         runner: InfraRunner,
-        #[arg(long = "profile", value_name = "PROFILE")]
+        #[arg(short = 'p', long = "profile", value_name = "PROFILE")]
         profiles: Vec<String>,
-        #[arg(long, value_name = "CONTEXT")]
+        #[arg(short = 'c', long, value_name = "CONTEXT")]
         kube_context: Option<String>,
+    },
+}
+
+#[derive(Clone, Subcommand)]
+enum CiCommand {
+    /// List configured CI tools and command mappings.
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run a configured Terraform command.
+    Terraform {
+        action: String,
+        #[arg(last = true, value_name = "ARG")]
+        args: Vec<String>,
+    },
+    /// Run a configured Ansible command.
+    Ansible {
+        action: String,
+        #[arg(last = true, value_name = "ARG")]
+        args: Vec<String>,
+    },
+    /// Run a configured SonarQube command.
+    Sonarqube {
+        action: String,
+        #[arg(last = true, value_name = "ARG")]
+        args: Vec<String>,
+    },
+}
+
+#[derive(Clone, Subcommand)]
+enum SkaffoldCommand {
+    /// Build all configured Skaffold artifacts.
+    Build,
+    /// Start the Skaffold development loop.
+    Dev {
+        #[arg(short = 'c', long, value_name = "CONTEXT")]
+        kube_context: String,
+    },
+    /// Deploy the configured Skaffold pipeline once.
+    Run {
+        #[arg(short = 'c', long, value_name = "CONTEXT")]
+        kube_context: String,
+    },
+    /// Delete the Skaffold deployment; requires explicit confirmation.
+    Delete {
+        #[arg(short = 'c', long, value_name = "CONTEXT")]
+        kube_context: String,
+        #[arg(long)]
+        confirm_delete: bool,
+    },
+    /// Show pods in the selected Kubernetes context.
+    Status {
+        #[arg(short = 'c', long, value_name = "CONTEXT")]
+        kube_context: String,
+    },
+}
+
+#[derive(Clone, Subcommand)]
+enum ChartCommand {
+    /// Lint the configured chart.
+    Lint {
+        #[arg(short = 'f', long = "values", value_name = "FILE")]
+        values: Vec<PathBuf>,
+    },
+    /// Render a chart locally.
+    Template {
+        release: String,
+        #[arg(short = 'n', long, value_name = "NAMESPACE")]
+        namespace: Option<String>,
+        #[arg(short = 'f', long = "values", value_name = "FILE")]
+        values: Vec<PathBuf>,
+    },
+    /// Install or update a release using the configured chart.
+    Install {
+        release: String,
+        #[arg(short = 'c', long, value_name = "CONTEXT")]
+        kube_context: String,
+        #[arg(short = 'n', long, value_name = "NAMESPACE")]
+        namespace: Option<String>,
+        #[arg(short = 'f', long = "values", value_name = "FILE")]
+        values: Vec<PathBuf>,
+    },
+    /// Upgrade an existing release using the configured chart.
+    Upgrade {
+        release: String,
+        #[arg(short = 'c', long, value_name = "CONTEXT")]
+        kube_context: String,
+        #[arg(short = 'n', long, value_name = "NAMESPACE")]
+        namespace: Option<String>,
+        #[arg(short = 'f', long = "values", value_name = "FILE")]
+        values: Vec<PathBuf>,
+    },
+    /// Uninstall a release; requires explicit confirmation.
+    Uninstall {
+        release: String,
+        #[arg(short = 'c', long, value_name = "CONTEXT")]
+        kube_context: String,
+        #[arg(short = 'n', long, value_name = "NAMESPACE")]
+        namespace: Option<String>,
+        #[arg(long)]
+        confirm_delete: bool,
+    },
+    /// Show the status of a Helm release.
+    Status {
+        release: String,
+        #[arg(short = 'c', long, value_name = "CONTEXT")]
+        kube_context: String,
+        #[arg(short = 'n', long, value_name = "NAMESPACE")]
+        namespace: Option<String>,
     },
 }
 
@@ -356,6 +570,8 @@ struct Config {
     workspace_profiles: BTreeMap<String, WorkspaceProfile>,
     #[serde(default)]
     active_profile: Option<String>,
+    #[serde(default)]
+    plugins: BTreeMap<String, PluginState>,
 }
 
 impl Default for Config {
@@ -378,6 +594,7 @@ impl Default for Config {
                 .collect(),
             workspace_profiles: BTreeMap::new(),
             active_profile: None,
+            plugins: BTreeMap::new(),
         }
     }
 }
@@ -385,6 +602,13 @@ impl Default for Config {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct WorkspaceProfile {
     path: PathBuf,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PluginState {
+    enabled: bool,
+    repository: String,
+    version: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -422,6 +646,7 @@ impl Default for ModuleState {
 struct WorkspaceManifest {
     workspace: WorkspaceSettings,
     infra: InfraSettings,
+    ci: CiSettings,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -458,6 +683,43 @@ struct InfraSettings {
     compose_profiles: BTreeMap<String, Vec<String>>,
 }
 
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct CiSettings {
+    terraform: Option<ConfiguredTool>,
+    ansible: Option<ConfiguredTool>,
+    sonarqube: Option<ConfiguredTool>,
+}
+
+impl CiSettings {
+    fn get(&self, name: &str) -> Option<&ConfiguredTool> {
+        match name {
+            "terraform" => self.terraform.as_ref(),
+            "ansible" => self.ansible.as_ref(),
+            "sonarqube" => self.sonarqube.as_ref(),
+            _ => None,
+        }
+    }
+
+    fn configured_tools(&self) -> Vec<(&'static str, &ConfiguredTool)> {
+        [
+            ("terraform", self.terraform.as_ref()),
+            ("ansible", self.ansible.as_ref()),
+            ("sonarqube", self.sonarqube.as_ref()),
+        ]
+        .into_iter()
+        .filter_map(|(name, tool)| tool.map(|tool| (name, tool)))
+        .collect()
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct ConfiguredTool {
+    path: PathBuf,
+    #[serde(default)]
+    commands: BTreeMap<String, Vec<String>>,
+}
+
 struct WorkspaceStore {
     root: PathBuf,
     manifest: WorkspaceManifest,
@@ -471,6 +733,15 @@ impl WorkspaceStore {
         compose_override: Option<PathBuf>,
         skaffold_override: Option<PathBuf>,
     ) -> Result<Self> {
+        Self::load_with_global_manifest(root, compose_override, skaffold_override, None)
+    }
+
+    fn load_with_global_manifest(
+        root: Option<PathBuf>,
+        compose_override: Option<PathBuf>,
+        skaffold_override: Option<PathBuf>,
+        global_manifest: Option<&WorkspaceManifest>,
+    ) -> Result<Self> {
         let root = root.unwrap_or(env::current_dir().context("failed to get current directory")?);
         let root = root
             .canonicalize()
@@ -482,14 +753,30 @@ impl WorkspaceStore {
                 manifest_path.display()
             )
         })?;
-        let manifest: WorkspaceManifest = toml::from_str(&contents)
+        let mut manifest: WorkspaceManifest = toml::from_str(&contents)
             .with_context(|| format!("failed to parse {}", manifest_path.display()))?;
+        if let Some(global_manifest) = global_manifest {
+            apply_global_workspace_defaults(&mut manifest, global_manifest);
+        }
         for (name, component) in &manifest.workspace.components {
             for action in component.actions.keys() {
                 if !COMPONENT_ACTIONS.contains(&action.as_str()) {
                     bail!(
                         "unknown action '{action}' for component '{name}'; supported actions: {}",
                         COMPONENT_ACTIONS.join(", ")
+                    );
+                }
+            }
+        }
+        for (tool_name, tool) in manifest.ci.configured_tools() {
+            for (action, command) in &tool.commands {
+                if action.trim().is_empty()
+                    || command
+                        .first()
+                        .is_none_or(|program| program.trim().is_empty())
+                {
+                    bail!(
+                        "CI command '{action}' for '{tool_name}' must include a non-empty program"
                     );
                 }
             }
@@ -535,6 +822,48 @@ impl WorkspaceStore {
             self.skaffold_file.clone(),
             "infra.skaffold_file",
         )
+    }
+}
+
+fn apply_global_workspace_defaults(workspace: &mut WorkspaceManifest, global: &WorkspaceManifest) {
+    for (name, projects) in &global.workspace.targets {
+        workspace
+            .workspace
+            .targets
+            .insert(name.clone(), projects.clone());
+    }
+    for (name, component) in &global.workspace.components {
+        workspace
+            .workspace
+            .components
+            .insert(name.clone(), component.clone());
+    }
+    if !global.infra.compose_file.as_os_str().is_empty() {
+        workspace.infra.compose_file = global.infra.compose_file.clone();
+    }
+    if !global.infra.skaffold_file.as_os_str().is_empty() {
+        workspace.infra.skaffold_file = global.infra.skaffold_file.clone();
+    }
+    if !global.infra.chart_directory.as_os_str().is_empty() {
+        workspace.infra.chart_directory = global.infra.chart_directory.clone();
+    }
+    if !global.infra.default_profiles.is_empty() {
+        workspace.infra.default_profiles = global.infra.default_profiles.clone();
+    }
+    for (name, services) in &global.infra.compose_profiles {
+        workspace
+            .infra
+            .compose_profiles
+            .insert(name.clone(), services.clone());
+    }
+    if global.ci.terraform.is_some() {
+        workspace.ci.terraform = global.ci.terraform.clone();
+    }
+    if global.ci.ansible.is_some() {
+        workspace.ci.ansible = global.ci.ansible.clone();
+    }
+    if global.ci.sonarqube.is_some() {
+        workspace.ci.sonarqube = global.ci.sonarqube.clone();
     }
 }
 
@@ -628,6 +957,550 @@ impl ConfigStore {
     }
 }
 
+#[derive(Serialize)]
+struct PluginRow<'a> {
+    name: &'a str,
+    version: &'a str,
+    status: &'static str,
+    repository: &'a str,
+}
+
+fn list_plugins(plugins: &BTreeMap<String, PluginState>, json: bool) -> Result<()> {
+    let rows = plugins
+        .iter()
+        .map(|(name, plugin)| PluginRow {
+            name,
+            version: &plugin.version,
+            status: if plugin.enabled {
+                "enabled"
+            } else {
+                "disabled"
+            },
+            repository: &plugin.repository,
+        })
+        .collect::<Vec<_>>();
+    if json {
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+    } else {
+        println!(
+            "{:<20} {:<16} {:<10} REPOSITORY",
+            "PLUGIN", "VERSION", "STATUS"
+        );
+        for row in rows {
+            println!(
+                "{:<20} {:<16} {:<10} {}",
+                row.name, row.version, row.status, row.repository
+            );
+        }
+        if plugins.is_empty() {
+            println!("No plugins installed.");
+        }
+    }
+    Ok(())
+}
+
+fn run_plugin_command(store: &mut ConfigStore, command: PluginCommand) -> Result<()> {
+    match command {
+        PluginCommand::List { json } => list_plugins(&store.config.plugins, json)?,
+        PluginCommand::Install {
+            name,
+            repository,
+            latest,
+            version,
+        } => install_plugin(
+            store,
+            &name,
+            repository.as_deref(),
+            latest,
+            version.as_deref(),
+        )?,
+        PluginCommand::Enable { name } => set_plugin_enabled(store, &name, true)?,
+        PluginCommand::Disable { name } => set_plugin_enabled(store, &name, false)?,
+        PluginCommand::Uninstall { name } => uninstall_plugin(store, &name)?,
+    }
+    Ok(())
+}
+
+fn install_plugin(
+    store: &mut ConfigStore,
+    name: &str,
+    repository: Option<&str>,
+    latest: bool,
+    version: Option<&str>,
+) -> Result<()> {
+    validate_plugin_name(name)?;
+    if latest == version.is_some() {
+        bail!("choose exactly one of --latest or --version <VERSION>");
+    }
+    let repository = match repository {
+        Some(repository) => normalize_github_repository(repository)?,
+        None if matches!(name, "workspace" | "infra" | "skaffold") => {
+            FIRST_PARTY_PLUGIN_REPOSITORY.to_owned()
+        }
+        None if name == "ai" => "WeenSpace/ws-ai".to_owned(),
+        None => bail!("plugin '{name}' requires --repo OWNER/REPO"),
+    };
+    let release = fetch_plugin_release(&repository, if latest { None } else { version })?;
+    let asset_name = plugin_asset_name(name)?;
+    let asset = release
+        .get("assets")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|assets| {
+            assets.iter().find(|asset| {
+                asset.get("name").and_then(serde_json::Value::as_str) == Some(&asset_name)
+            })
+        })
+        .with_context(|| {
+            format!(
+                "release for {repository} does not contain required plugin asset '{asset_name}'"
+            )
+        })?;
+    let asset_url = asset
+        .get("browser_download_url")
+        .and_then(serde_json::Value::as_str)
+        .context("plugin release asset is missing a download URL")?;
+    let digest = asset
+        .get("digest")
+        .and_then(serde_json::Value::as_str)
+        .context(
+            "plugin release asset has no GitHub SHA-256 digest; refusing unverified installation",
+        )?;
+    let digest = digest
+        .strip_prefix("sha256:")
+        .filter(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .context("plugin release asset has an invalid SHA-256 digest")?;
+    if !asset_url.starts_with("https://github.com/") {
+        bail!("GitHub release asset URL must use HTTPS and github.com");
+    }
+    let version = release
+        .get("tag_name")
+        .and_then(serde_json::Value::as_str)
+        .context("GitHub release response is missing tag_name")?
+        .to_owned();
+    validate_plugin_version(&version)?;
+    let config_parent = store
+        .path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(config_parent).with_context(|| {
+        format!(
+            "failed to create config directory {}",
+            config_parent.display()
+        )
+    })?;
+    let binary_path = download_plugin_asset(&store.path, name, &version, asset_url, digest)?;
+
+    store.config.plugins.insert(
+        name.to_owned(),
+        PluginState {
+            enabled: true,
+            repository: repository.clone(),
+            version: version.clone(),
+        },
+    );
+    store.save()?;
+    println!("Installed plugin '{name}' {version} from {repository}.");
+    println!("Plugin executable: {}", binary_path.display());
+    Ok(())
+}
+
+fn fetch_plugin_release(repository: &str, version: Option<&str>) -> Result<serde_json::Value> {
+    let endpoint = match version {
+        Some(version) => {
+            validate_plugin_version(version)?;
+            format!("https://api.github.com/repos/{repository}/releases/tags/{version}")
+        }
+        None => format!("https://api.github.com/repos/{repository}/releases/latest"),
+    };
+    let output = ProcessCommand::new("curl")
+        .args([
+            "--disable",
+            "--fail",
+            "--location",
+            "--silent",
+            "--show-error",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--max-time",
+            "60",
+            "--header",
+            "Accept: application/vnd.github+json",
+            "--header",
+            "User-Agent: ws-cli",
+            &endpoint,
+        ])
+        .output()
+        .context("failed to run curl; install curl to download plugins")?;
+    if !output.status.success() {
+        bail!(
+            "GitHub release lookup failed for {repository}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    serde_json::from_slice(&output.stdout).context("GitHub returned invalid release metadata")
+}
+
+fn normalize_github_repository(repository: &str) -> Result<String> {
+    let repository = repository.trim().trim_end_matches('/');
+    let repository = repository
+        .strip_prefix("https://github.com/")
+        .unwrap_or(repository);
+    let repository = repository.strip_suffix(".git").unwrap_or(repository);
+    let parts = repository.split('/').collect::<Vec<_>>();
+    if parts.len() != 2
+        || parts.iter().any(|part| {
+            part.is_empty()
+                || matches!(*part, "." | "..")
+                || !part
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        })
+    {
+        bail!("repository must be OWNER/REPO or https://github.com/OWNER/REPO");
+    }
+    Ok(repository.to_owned())
+}
+
+fn validate_plugin_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || !name.chars().all(|character| {
+            character.is_ascii_lowercase() || character.is_ascii_digit() || character == '-'
+        })
+        || !name.as_bytes()[0].is_ascii_lowercase()
+    {
+        bail!(
+            "plugin names must start with a lowercase letter and contain only lowercase letters, digits, and '-'"
+        );
+    }
+    Ok(())
+}
+
+fn validate_plugin_version(version: &str) -> Result<()> {
+    if version.is_empty()
+        || matches!(version, "." | "..")
+        || !version.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '+' | '_')
+        })
+    {
+        bail!("plugin versions may contain only ASCII letters, digits, '.', '-', '+', and '_'");
+    }
+    Ok(())
+}
+
+fn plugin_asset_name(name: &str) -> Result<String> {
+    validate_plugin_name(name)?;
+    let target = plugin_target_triple()?;
+    let suffix = if cfg!(windows) { ".exe" } else { "" };
+    Ok(format!("ws-plugin-{name}-{target}{suffix}"))
+}
+
+fn plugin_target_triple() -> Result<&'static str> {
+    match (env::consts::ARCH, env::consts::OS) {
+        ("x86_64", "linux") => Ok("x86_64-unknown-linux-gnu"),
+        ("aarch64", "linux") => Ok("aarch64-unknown-linux-gnu"),
+        ("x86_64", "macos") => Ok("x86_64-apple-darwin"),
+        ("aarch64", "macos") => Ok("aarch64-apple-darwin"),
+        ("x86_64", "windows") => Ok("x86_64-pc-windows-msvc"),
+        ("aarch64", "windows") => Ok("aarch64-pc-windows-msvc"),
+        (architecture, operating_system) => {
+            bail!("plugin installation is not supported on {architecture}-{operating_system}")
+        }
+    }
+}
+
+fn plugin_directory(config_path: &Path, name: &str) -> Result<PathBuf> {
+    validate_plugin_name(name)?;
+    let absolute = std::path::absolute(config_path)
+        .with_context(|| format!("failed to resolve config path {}", config_path.display()))?;
+    let parent = absolute
+        .parent()
+        .context("plugin config path has no parent directory")?
+        .canonicalize()
+        .context("failed to resolve plugin config directory")?;
+    let filename = absolute
+        .file_name()
+        .context("plugin config path has no filename")?;
+    let resolved = parent.join(filename);
+    let namespace = format!(
+        "{:x}",
+        Sha256::digest(resolved.as_os_str().as_encoded_bytes())
+    );
+    Ok(default_user_ws_directory()
+        .join("plugins")
+        .join(namespace)
+        .join(name))
+}
+
+fn plugin_executable_path(config_path: &Path, name: &str, version: &str) -> Result<PathBuf> {
+    validate_plugin_name(name)?;
+    validate_plugin_version(version)?;
+    let suffix = if cfg!(windows) { ".exe" } else { "" };
+    Ok(plugin_directory(config_path, name)?
+        .join(version)
+        .join(format!("ws-plugin-{name}{suffix}")))
+}
+
+fn verify_plugin_digest(path: &Path, expected: &str) -> Result<()> {
+    let mut file = fs::File::open(path)
+        .with_context(|| format!("failed to open plugin asset {}", path.display()))?;
+    let mut hash = Sha256::new();
+    let mut buffer = [0; 65536];
+    loop {
+        let count = file
+            .read(&mut buffer)
+            .context("failed to read plugin asset")?;
+        if count == 0 {
+            break;
+        }
+        hash.update(&buffer[..count]);
+    }
+    let actual = format!("{:x}", hash.finalize());
+    if !actual.eq_ignore_ascii_case(expected) {
+        bail!("plugin asset SHA-256 mismatch; refusing installation");
+    }
+    Ok(())
+}
+
+fn download_plugin_asset(
+    config_path: &Path,
+    name: &str,
+    version: &str,
+    asset_url: &str,
+    digest: &str,
+) -> Result<PathBuf> {
+    let destination = plugin_executable_path(config_path, name, version)?;
+    if destination.is_file() {
+        verify_plugin_digest(&destination, digest).context(
+            "installed plugin differs from the requested release; uninstall it before reinstalling",
+        )?;
+        return Ok(destination);
+    }
+    let directory = destination
+        .parent()
+        .context("plugin executable path has no parent directory")?;
+    fs::create_dir_all(directory)
+        .with_context(|| format!("failed to create plugin directory {}", directory.display()))?;
+
+    let temporary = tempfile::NamedTempFile::new_in(directory)
+        .with_context(|| format!("failed to create temporary file in {}", directory.display()))?
+        .into_temp_path();
+    let output = ProcessCommand::new("curl")
+        .args([
+            "--disable",
+            "--fail",
+            "--location",
+            "--silent",
+            "--show-error",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--max-time",
+            "300",
+            "--output",
+        ])
+        .arg(&temporary)
+        .arg(asset_url)
+        .output()
+        .context("failed to run curl; install curl to download plugins")?;
+    if !output.status.success() {
+        bail!(
+            "plugin download failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    if !temporary.is_file() || fs::metadata(&temporary)?.len() == 0 {
+        bail!("downloaded plugin asset is empty");
+    }
+    verify_plugin_digest(&temporary, digest)?;
+    set_plugin_executable(&temporary)?;
+    temporary.persist(&destination).with_context(|| {
+        format!(
+            "failed to install plugin executable {}",
+            destination.display()
+        )
+    })?;
+    Ok(destination)
+}
+
+#[cfg(unix)]
+fn set_plugin_executable(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut permissions = fs::metadata(path)
+        .with_context(|| format!("failed to inspect plugin {}", path.display()))?
+        .permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(path, permissions)
+        .with_context(|| format!("failed to make plugin executable {}", path.display()))
+}
+
+#[cfg(unix)]
+fn plugin_is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path)
+        .map(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn plugin_is_executable(path: &Path) -> bool {
+    path.is_file()
+}
+
+#[cfg(not(unix))]
+fn set_plugin_executable(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
+fn set_plugin_enabled(store: &mut ConfigStore, name: &str, enabled: bool) -> Result<()> {
+    validate_plugin_name(name)?;
+    let plugin = store
+        .config
+        .plugins
+        .get(name)
+        .with_context(|| format!("plugin '{name}' is not installed"))?;
+    if enabled {
+        let executable = plugin_executable_path(&store.path, name, &plugin.version)?;
+        if !plugin_is_executable(&executable) {
+            bail!(
+                "plugin '{name}' executable is missing or not executable: {}",
+                executable.display()
+            );
+        }
+    }
+    store
+        .config
+        .plugins
+        .get_mut(name)
+        .context("plugin registration disappeared while updating state")?
+        .enabled = enabled;
+    store.save()?;
+    println!(
+        "{} plugin '{name}'.",
+        if enabled { "Enabled" } else { "Disabled" }
+    );
+    Ok(())
+}
+
+fn uninstall_plugin(store: &mut ConfigStore, name: &str) -> Result<()> {
+    validate_plugin_name(name)?;
+    if !store.config.plugins.contains_key(name) {
+        bail!("plugin '{name}' is not installed");
+    }
+    let directory = plugin_directory(&store.path, name)?;
+    if directory.exists() {
+        fs::remove_dir_all(&directory).with_context(|| {
+            format!("failed to remove plugin directory {}", directory.display())
+        })?;
+    }
+    store.config.plugins.remove(name);
+    store.save()?;
+    println!("Uninstalled plugin '{name}'.");
+    Ok(())
+}
+
+fn run_installed_plugin(
+    store: &ConfigStore,
+    name: &str,
+    arguments: impl IntoIterator<Item = OsString>,
+) -> Result<()> {
+    let plugin = store.config.plugins.get(name).with_context(|| {
+        format!(
+            "plugin '{name}' is not installed; install it with `ws plugin install {name} --latest`"
+        )
+    })?;
+    if !plugin.enabled {
+        bail!("plugin '{name}' is disabled; enable it with `ws plugin enable {name}`");
+    }
+    let executable = plugin_executable_path(&store.path, name, &plugin.version)?;
+    if !plugin_is_executable(&executable) {
+        bail!(
+            "plugin '{name}' executable is missing or not executable: {}",
+            executable.display()
+        );
+    }
+    let mut process = ProcessCommand::new(&executable);
+    process.args(arguments);
+    let status = process.status().with_context(|| {
+        format!(
+            "failed to start plugin '{name}' at {}",
+            executable.display()
+        )
+    })?;
+    if !status.success() {
+        bail!("plugin '{name}' exited with status {status}");
+    }
+    Ok(())
+}
+
+fn builtin_plugin_is_active(name: &str) -> bool {
+    match name {
+        "workspace" => cfg!(feature = "plugin-workspace"),
+        "infra" => cfg!(feature = "plugin-infra"),
+        "skaffold" => cfg!(feature = "plugin-skaffold"),
+        _ => false,
+    }
+}
+
+fn dispatch_builtin_plugin(config: Option<PathBuf>, name: &str) -> Result<()> {
+    let store = ConfigStore::load(config)?;
+    run_installed_plugin(&store, name, env::args_os().skip(1))
+}
+
+fn run_external_plugin(arguments: Vec<OsString>, options: GlobalOptions) -> Result<()> {
+    let mut arguments = arguments.into_iter();
+    let name = arguments
+        .next()
+        .context("plugin command name was not provided")?;
+    let name = name
+        .to_str()
+        .context("plugin command name is not valid UTF-8")?;
+    validate_plugin_name(name)?;
+    let store = ConfigStore::load(options.config.clone())?;
+    let mut forwarded = Vec::new();
+    if let Some(config) = options.config {
+        forwarded.extend([OsString::from("--config"), config.into_os_string()]);
+    }
+    if let Some(agent_home) = options.agent_home {
+        forwarded.extend([OsString::from("--agent-home"), agent_home.into_os_string()]);
+    }
+    if options.max_memory_mib != DEFAULT_MAX_MEMORY_MIB {
+        forwarded.extend([
+            OsString::from("--max-memory-mib"),
+            OsString::from(options.max_memory_mib.to_string()),
+        ]);
+    }
+    if let Some(workspace) = options.workspace {
+        forwarded.extend([OsString::from("--workspace"), workspace.into_os_string()]);
+    }
+    if let Some(profile) = options.profile {
+        forwarded.extend([
+            OsString::from("--workspace-profile"),
+            OsString::from(profile),
+        ]);
+    }
+    if options.all_workspaces {
+        forwarded.push(OsString::from("--all-workspaces"));
+    }
+    if let Some(compose_file) = options.compose_file {
+        forwarded.extend([
+            OsString::from("--compose-file"),
+            compose_file.into_os_string(),
+        ]);
+    }
+    if let Some(skaffold_file) = options.skaffold_file {
+        forwarded.extend([
+            OsString::from("--skaffold-file"),
+            skaffold_file.into_os_string(),
+        ]);
+    }
+    forwarded.extend(arguments);
+    run_installed_plugin(&store, name, forwarded)
+}
+
 fn main() {
     if let Err(error) = run() {
         eprintln!("error: {error:#}");
@@ -647,6 +1520,12 @@ fn run() -> Result<()> {
         skaffold_file,
         command,
     } = Cli::parse();
+    let workspace = match workspace {
+        Some(None) if !matches!(command, Command::List { command: None, .. }) => {
+            bail!("--workspace requires a directory except when listing registered workspaces")
+        }
+        workspace => workspace.flatten(),
+    };
     match command {
         Command::Info => print_cli_info()?,
         Command::Init => {
@@ -667,8 +1546,59 @@ fn run() -> Result<()> {
             let mut store = ConfigStore::load(config)?;
             run_config(&mut store, command)?;
         }
-        Command::Workspace {
-            command: WorkspaceCommand::List { json: true },
+        Command::List {
+            command: Some(ListCommand::Plugin { json: plugin_json }),
+            json,
+        } => {
+            reject_workspace_selection(workspace, profile, all_workspaces)?;
+            let store = ConfigStore::load(config)?;
+            list_plugins(&store.config.plugins, json || plugin_json)?;
+        }
+        Command::List {
+            command: None,
+            json,
+        } => list_workspace_registry(&config, workspace, profile, all_workspaces, json)?,
+        Command::Workspace { command } => {
+            if builtin_plugin_is_active("workspace") {
+                let config_store = ConfigStore::load(config)?;
+                let workspaces =
+                    select_workspaces(&config_store, workspace, profile, all_workspaces)?;
+                if matches!(command, WorkspaceCommand::List { json: true }) {
+                    list_json_for_workspaces(
+                        &workspaces,
+                        compose_file.as_ref(),
+                        skaffold_file.as_ref(),
+                        |store| Ok(serde_json::Value::Array(workspace_items(store))),
+                    )?;
+                } else {
+                    run_for_workspaces(
+                        &workspaces,
+                        compose_file.as_ref(),
+                        skaffold_file.as_ref(),
+                        |store| run_workspace(store, command.clone()),
+                    )?;
+                }
+            } else {
+                dispatch_builtin_plugin(config, "workspace")?;
+            }
+        }
+        Command::Infra { command } => {
+            if builtin_plugin_is_active("infra") {
+                let config_store = ConfigStore::load(config)?;
+                let workspaces =
+                    select_workspaces(&config_store, workspace, profile, all_workspaces)?;
+                run_for_workspaces(
+                    &workspaces,
+                    compose_file.as_ref(),
+                    skaffold_file.as_ref(),
+                    |store| run_infra(store, command.clone()),
+                )?;
+            } else {
+                dispatch_builtin_plugin(config, "infra")?;
+            }
+        }
+        Command::Ci {
+            command: CiCommand::List { json: true },
         } => {
             let config_store = ConfigStore::load(config)?;
             let workspaces = select_workspaces(&config_store, workspace, profile, all_workspaces)?;
@@ -676,27 +1606,42 @@ fn run() -> Result<()> {
                 &workspaces,
                 compose_file.as_ref(),
                 skaffold_file.as_ref(),
-                |store| Ok(serde_json::Value::Array(workspace_items(store))),
+                ci_items,
             )?;
         }
-        Command::Workspace { command } => {
+        Command::Ci { command } => {
             let config_store = ConfigStore::load(config)?;
             let workspaces = select_workspaces(&config_store, workspace, profile, all_workspaces)?;
             run_for_workspaces(
                 &workspaces,
                 compose_file.as_ref(),
                 skaffold_file.as_ref(),
-                |store| run_workspace(store, command.clone()),
+                |store| run_ci(store, command.clone()),
             )?;
         }
-        Command::Infra { command } => {
+        Command::Skaffold { command } => {
+            if builtin_plugin_is_active("skaffold") {
+                let config_store = ConfigStore::load(config)?;
+                let workspaces =
+                    select_workspaces(&config_store, workspace, profile, all_workspaces)?;
+                run_for_workspaces(
+                    &workspaces,
+                    compose_file.as_ref(),
+                    skaffold_file.as_ref(),
+                    |store| run_skaffold(store, command.clone()),
+                )?;
+            } else {
+                dispatch_builtin_plugin(config, "skaffold")?;
+            }
+        }
+        Command::Chart { command } => {
             let config_store = ConfigStore::load(config)?;
             let workspaces = select_workspaces(&config_store, workspace, profile, all_workspaces)?;
             run_for_workspaces(
                 &workspaces,
                 compose_file.as_ref(),
                 skaffold_file.as_ref(),
-                |store| run_infra(store, command.clone()),
+                |store| run_chart(store, command.clone()),
             )?;
         }
         Command::Component {
@@ -731,25 +1676,46 @@ fn run() -> Result<()> {
                 |store| run_component(store, &component, ComponentAction::Deploy),
             )?;
         }
-        Command::Agent { command } => {
-            let catalog = agent_home.unwrap_or_else(agents::default_catalog_path);
-            if matches!(&command, AgentCommand::Copy { .. }) {
-                let config_store = ConfigStore::load(config)?;
-                let workspaces =
-                    select_workspaces(&config_store, workspace, profile, all_workspaces)?;
-                run_for_workspace_paths(&workspaces, |root| {
-                    agents::copy_to_workspace(&catalog, &command, root)
-                })?;
-            } else {
-                reject_workspace_selection(workspace, profile, all_workspaces)?;
-                agents::run_catalog(&catalog, command)?;
-            }
+        Command::Agent { arguments } => {
+            let mut plugin_arguments = vec![OsString::from("ai"), OsString::from("agent")];
+            plugin_arguments.extend(arguments);
+            run_external_plugin(
+                plugin_arguments,
+                GlobalOptions {
+                    config,
+                    agent_home,
+                    max_memory_mib,
+                    workspace,
+                    profile,
+                    all_workspaces,
+                    compose_file,
+                    skaffold_file,
+                },
+            )?;
         }
         Command::Module { command } => {
             reject_workspace_selection(workspace, profile, all_workspaces)?;
             let mut store = ConfigStore::load(config)?;
             run_module(&mut store, command, max_memory_mib)?;
         }
+        Command::Plugin { command } => {
+            reject_workspace_selection(workspace, profile, all_workspaces)?;
+            let mut store = ConfigStore::load(config)?;
+            run_plugin_command(&mut store, command)?;
+        }
+        Command::External(arguments) => run_external_plugin(
+            arguments,
+            GlobalOptions {
+                config,
+                agent_home,
+                max_memory_mib,
+                workspace,
+                profile,
+                all_workspaces,
+                compose_file,
+                skaffold_file,
+            },
+        )?,
     }
     Ok(())
 }
@@ -914,7 +1880,112 @@ fn list_json_for_workspaces(
     } else {
         println!("{}", serde_json::to_string_pretty(&grouped_items)?);
     }
+
     Ok(())
+}
+
+#[derive(Serialize)]
+struct WorkspaceRow {
+    name: String,
+    folder: PathBuf,
+}
+
+fn list_workspace_registry(
+    config: &Option<PathBuf>,
+    workspace: Option<PathBuf>,
+    profile: Option<String>,
+    _all_workspaces: bool,
+    json: bool,
+) -> Result<()> {
+    let config_store = ConfigStore::load(config.clone())?;
+    let no_workspace_filter = workspace.is_none();
+    let rows = if let Some(workspace) = workspace {
+        vec![workspace_row_for_directory(
+            &config_store.config,
+            &workspace,
+        )?]
+    } else if let Some(profile) = profile {
+        let workspace = config_store
+            .config
+            .workspace_profiles
+            .get(&profile)
+            .with_context(|| format!("unknown workspace profile '{profile}'"))?;
+        vec![WorkspaceRow {
+            name: profile,
+            folder: workspace.path.clone(),
+        }]
+    } else {
+        config_store
+            .config
+            .workspace_profiles
+            .iter()
+            .map(|(name, profile)| WorkspaceRow {
+                name: name.clone(),
+                folder: profile.path.clone(),
+            })
+            .collect()
+    };
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+    } else {
+        let name_width = rows
+            .iter()
+            .map(|row| row.name.chars().count())
+            .max()
+            .unwrap_or(4)
+            .max(4);
+        println!("{:<name_width$}  FOLDER", "NAME");
+        for row in rows {
+            println!("{:<name_width$}  {}", row.name, row.folder.display());
+        }
+        if config_store.config.workspace_profiles.is_empty() && no_workspace_filter {
+            eprintln!("No workspaces registered. Use `ws config profile add` or pass `-w DIR`.");
+        }
+    }
+    Ok(())
+}
+
+fn workspace_row_for_directory(config: &Config, path: &Path) -> Result<WorkspaceRow> {
+    let folder = path
+        .canonicalize()
+        .with_context(|| format!("workspace directory {} does not exist", path.display()))?;
+    if !folder.is_dir() {
+        bail!("workspace path is not a directory: {}", folder.display());
+    }
+
+    let name = config
+        .active_profile
+        .as_deref()
+        .filter(|active| {
+            config
+                .workspace_profiles
+                .get(*active)
+                .is_some_and(|profile| workspace_paths_match(&profile.path, &folder))
+        })
+        .map(str::to_owned)
+        .or_else(|| {
+            config
+                .workspace_profiles
+                .iter()
+                .find(|(_, profile)| workspace_paths_match(&profile.path, &folder))
+                .map(|(name, _)| name.clone())
+        })
+        .or_else(|| {
+            folder
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| folder.display().to_string());
+
+    Ok(WorkspaceRow { name, folder })
+}
+
+fn workspace_paths_match(profile_path: &Path, selected_path: &Path) -> bool {
+    profile_path == selected_path
+        || profile_path
+            .canonicalize()
+            .is_ok_and(|canonical| canonical == selected_path)
 }
 
 fn select_workspaces(
@@ -998,12 +2069,21 @@ fn run_for_workspaces(
     skaffold_override: Option<&PathBuf>,
     mut operation: impl FnMut(&WorkspaceStore) -> Result<()>,
 ) -> Result<()> {
+    let global_manifest = load_global_workspace_manifest()?;
     run_for_workspace_paths(workspaces, |root| {
-        let store = WorkspaceStore::load(
-            Some(root.to_path_buf()),
-            compose_override.cloned(),
-            skaffold_override.cloned(),
-        )?;
+        let store = match global_manifest.as_ref() {
+            Some(manifest) => WorkspaceStore::load_with_global_manifest(
+                Some(root.to_path_buf()),
+                compose_override.cloned(),
+                skaffold_override.cloned(),
+                Some(manifest),
+            )?,
+            None => WorkspaceStore::load(
+                Some(root.to_path_buf()),
+                compose_override.cloned(),
+                skaffold_override.cloned(),
+            )?,
+        };
         operation(&store)
     })
 }
@@ -1100,6 +2180,9 @@ fn print_cli_info() -> Result<()> {
         ("agent", "Agent commands"),
         ("workspace", "Workspace commands"),
         ("infra", "Infrastructure commands"),
+        ("ci", "CI tool commands"),
+        ("skaffold", "Skaffold commands"),
+        ("chart", "Helm chart commands"),
         ("component", "Component commands"),
         ("module", "Module commands"),
     ] {
@@ -1170,6 +2253,78 @@ fn component_items(store: &WorkspaceStore) -> Result<serde_json::Value> {
     ))
 }
 
+fn ci_items(store: &WorkspaceStore) -> Result<serde_json::Value> {
+    Ok(serde_json::Value::Array(
+        store
+            .manifest
+            .ci
+            .configured_tools()
+            .into_iter()
+            .map(|(name, tool)| {
+                serde_json::json!({
+                    "name": name,
+                    "path": tool.path,
+                    "commands": tool.commands.keys().collect::<Vec<_>>(),
+                })
+            })
+            .collect::<Vec<_>>(),
+    ))
+}
+
+fn list_ci_tools(store: &WorkspaceStore, json: bool) -> Result<()> {
+    let tools = ci_items(store)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&tools)?);
+    } else if tools.as_array().is_some_and(|items| items.is_empty()) {
+        println!("No CI tools configured in the shared config or ws.toml.");
+    } else {
+        println!("{:<14} {:<32} COMMANDS", "TOOL", "PATH");
+        for (name, tool) in store.manifest.ci.configured_tools() {
+            println!(
+                "{:<14} {:<32} {}",
+                name,
+                tool.path.display(),
+                display_list(&tool.commands.keys().map(String::as_str).collect::<Vec<_>>())
+            );
+        }
+    }
+    Ok(())
+}
+
+fn run_ci(store: &WorkspaceStore, command: CiCommand) -> Result<()> {
+    match command {
+        CiCommand::List { json } => list_ci_tools(store, json),
+        CiCommand::Terraform { action, args } => run_ci_action(store, "terraform", &action, &args),
+        CiCommand::Ansible { action, args } => run_ci_action(store, "ansible", &action, &args),
+        CiCommand::Sonarqube { action, args } => run_ci_action(store, "sonarqube", &action, &args),
+    }
+}
+
+fn run_ci_action(
+    store: &WorkspaceStore,
+    tool_name: &str,
+    action: &str,
+    extra_args: &[String],
+) -> Result<()> {
+    let tool =
+        store.manifest.ci.get(tool_name).with_context(|| {
+            format!("CI tool '{tool_name}' is not configured; run `ws ci list`")
+        })?;
+    let command = tool.commands.get(action).with_context(|| {
+        format!(
+            "CI command '{tool_name} {action}' is not configured in the shared config or ws.toml"
+        )
+    })?;
+    run_configured_command(
+        store,
+        &tool.path,
+        &format!("ci.{tool_name}.path"),
+        command,
+        extra_args,
+        &format!("ci.{tool_name}.commands.{action}"),
+    )
+}
+
 fn run_component(store: &WorkspaceStore, name: &str, action: ComponentAction) -> Result<()> {
     let component = store
         .manifest
@@ -1181,23 +2336,48 @@ fn run_component(store: &WorkspaceStore, name: &str, action: ComponentAction) ->
     let command = component.actions.get(action_name).with_context(|| {
         format!("component '{name}' has no '{action_name}' action configured in ws.toml")
     })?;
-    let (program, args) = command
+    run_configured_command(
+        store,
+        &component.path,
+        &format!("workspace.components.{name}.path"),
+        command,
+        &[],
+        &format!("workspace.components.{name}.actions.{action_name}"),
+    )
+}
+
+fn run_configured_command(
+    store: &WorkspaceStore,
+    relative_path: &Path,
+    path_setting: &str,
+    command: &[String],
+    extra_args: &[String],
+    setting: &str,
+) -> Result<()> {
+    let (program, args) = configured_program_and_args(command, extra_args, setting)?;
+    let cwd = resolve_workspace_path(&store.root, relative_path.to_path_buf(), path_setting)?;
+    if !cwd.is_dir() {
+        bail!("{path_setting} is not a directory: {}", cwd.display());
+    }
+    run_process(&program, &args, &cwd)
+        .with_context(|| format!("configured command '{setting}' failed"))
+}
+
+fn configured_program_and_args(
+    command: &[String],
+    extra_args: &[String],
+    setting: &str,
+) -> Result<(String, Vec<String>)> {
+    let (program, configured_args) = command
         .split_first()
         .filter(|(program, _)| !program.is_empty())
-        .with_context(|| format!("component '{name}' action '{action_name}' command is empty"))?;
-    let cwd = resolve_workspace_path(
-        &store.root,
-        component.path.clone(),
-        &format!("workspace.components.{name}.path"),
-    )?;
-    if !cwd.is_dir() {
-        bail!(
-            "component '{name}' path is not a directory: {}",
-            cwd.display()
-        );
-    }
-    run_process(program, args, &cwd)
-        .with_context(|| format!("{action_name} failed for component '{name}'"))
+        .with_context(|| format!("{setting} command must include a non-empty program"))?;
+    let args = configured_args
+        .iter()
+        .chain(extra_args)
+        .cloned()
+        .collect::<Vec<_>>();
+    Ok((program.clone(), args))
 }
 
 fn run_workspace(store: &WorkspaceStore, command: WorkspaceCommand) -> Result<()> {
@@ -1211,15 +2391,7 @@ fn run_workspace(store: &WorkspaceStore, command: WorkspaceCommand) -> Result<()
             if target.is_some() || project.is_some() {
                 bail!("Skaffold builds all configured image artifacts; omit target and --project");
             }
-            run_process(
-                "skaffold",
-                &[
-                    "build".to_owned(),
-                    "--filename".to_owned(),
-                    store.skaffold_file()?.to_string_lossy().into_owned(),
-                ],
-                &store.root,
-            )
+            run_skaffold_action(store, "build", None)
         }
         WorkspaceCommand::Build {
             target,
@@ -1252,17 +2424,7 @@ fn run_workspace(store: &WorkspaceStore, command: WorkspaceCommand) -> Result<()
                 );
             }
             let context = required_context(kube_context)?;
-            run_process(
-                "skaffold",
-                &[
-                    "dev".to_owned(),
-                    "--filename".to_owned(),
-                    store.skaffold_file()?.to_string_lossy().into_owned(),
-                    "--kube-context".to_owned(),
-                    context,
-                ],
-                &store.root,
-            )
+            run_skaffold_action(store, "dev", Some(&context))
         }
         WorkspaceCommand::Start {
             target,
@@ -1277,6 +2439,206 @@ fn run_workspace(store: &WorkspaceStore, command: WorkspaceCommand) -> Result<()
                 .context("local start requires a target; choose one from `ws workspace list`")?;
             start_target(store, &target, project.as_deref())
         }
+    }
+}
+
+fn run_skaffold(store: &WorkspaceStore, command: SkaffoldCommand) -> Result<()> {
+    match command {
+        SkaffoldCommand::Build => run_skaffold_action(store, "build", None),
+        SkaffoldCommand::Dev { kube_context } => {
+            let context = required_context(Some(kube_context))?;
+            run_skaffold_action(store, "dev", Some(&context))
+        }
+        SkaffoldCommand::Run { kube_context } => {
+            let context = required_context(Some(kube_context))?;
+            run_skaffold_action(store, "run", Some(&context))
+        }
+        SkaffoldCommand::Delete {
+            kube_context,
+            confirm_delete,
+        } => {
+            if !confirm_delete {
+                bail!("Skaffold delete removes deployed resources; pass --confirm-delete");
+            }
+            let context = required_context(Some(kube_context))?;
+            run_skaffold_action(store, "delete", Some(&context))
+        }
+        SkaffoldCommand::Status { kube_context } => {
+            let context = required_context(Some(kube_context))?;
+            run_kubectl_status(store, &context)
+        }
+    }
+}
+
+fn run_skaffold_action(
+    store: &WorkspaceStore,
+    action: &str,
+    kube_context: Option<&str>,
+) -> Result<()> {
+    let args = skaffold_args(store, action, kube_context)?;
+    run_process("skaffold", &args, &store.root)
+}
+
+fn skaffold_args(
+    store: &WorkspaceStore,
+    action: &str,
+    kube_context: Option<&str>,
+) -> Result<Vec<String>> {
+    let mut args = vec![
+        action.to_owned(),
+        "--filename".to_owned(),
+        store.skaffold_file()?.to_string_lossy().into_owned(),
+    ];
+    if let Some(context) = kube_context {
+        args.push("--kube-context".to_owned());
+        args.push(context.to_owned());
+    }
+    Ok(args)
+}
+
+fn run_kubectl_status(store: &WorkspaceStore, kube_context: &str) -> Result<()> {
+    run_process(
+        "kubectl",
+        &[
+            "--context".to_owned(),
+            kube_context.to_owned(),
+            "get".to_owned(),
+            "pods".to_owned(),
+            "--all-namespaces".to_owned(),
+        ],
+        &store.root,
+    )
+}
+
+fn run_chart(store: &WorkspaceStore, command: ChartCommand) -> Result<()> {
+    let args = chart_args(store, command)?;
+    run_process("helm", &args, &store.root)
+}
+
+fn chart_args(store: &WorkspaceStore, command: ChartCommand) -> Result<Vec<String>> {
+    let chart_path = store.chart_directory()?;
+    if !chart_path.is_dir() {
+        bail!(
+            "infra.chart_directory is not a directory: {}",
+            chart_path.display()
+        );
+    }
+
+    let args = match command {
+        ChartCommand::Lint { values } => {
+            let mut args = vec!["lint".to_owned(), chart_path.to_string_lossy().into_owned()];
+            args.extend(chart_values_args(store, &values)?);
+            args
+        }
+        ChartCommand::Template {
+            release,
+            namespace,
+            values,
+        } => {
+            let mut args = vec![
+                "template".to_owned(),
+                release,
+                chart_path.to_string_lossy().into_owned(),
+            ];
+            append_namespace(&mut args, namespace.as_deref());
+            args.extend(chart_values_args(store, &values)?);
+            args
+        }
+        ChartCommand::Install {
+            release,
+            kube_context,
+            namespace,
+            values,
+        } => {
+            let context = required_context(Some(kube_context))?;
+            let mut args = vec![
+                "upgrade".to_owned(),
+                "--install".to_owned(),
+                release,
+                chart_path.to_string_lossy().into_owned(),
+                "--kube-context".to_owned(),
+                context,
+            ];
+            append_namespace(&mut args, namespace.as_deref());
+            if namespace.is_some() {
+                args.push("--create-namespace".to_owned());
+            }
+            args.extend(chart_values_args(store, &values)?);
+            args
+        }
+        ChartCommand::Upgrade {
+            release,
+            kube_context,
+            namespace,
+            values,
+        } => {
+            let context = required_context(Some(kube_context))?;
+            let mut args = vec![
+                "upgrade".to_owned(),
+                release,
+                chart_path.to_string_lossy().into_owned(),
+                "--kube-context".to_owned(),
+                context,
+            ];
+            append_namespace(&mut args, namespace.as_deref());
+            args.extend(chart_values_args(store, &values)?);
+            args
+        }
+        ChartCommand::Uninstall {
+            release,
+            kube_context,
+            namespace,
+            confirm_delete,
+        } => {
+            if !confirm_delete {
+                bail!("Helm uninstall removes a release; pass --confirm-delete");
+            }
+            let context = required_context(Some(kube_context))?;
+            let mut args = vec![
+                "uninstall".to_owned(),
+                release,
+                "--kube-context".to_owned(),
+                context,
+            ];
+            append_namespace(&mut args, namespace.as_deref());
+            args
+        }
+        ChartCommand::Status {
+            release,
+            kube_context,
+            namespace,
+        } => {
+            let context = required_context(Some(kube_context))?;
+            let mut args = vec![
+                "status".to_owned(),
+                release,
+                "--kube-context".to_owned(),
+                context,
+            ];
+            append_namespace(&mut args, namespace.as_deref());
+            args
+        }
+    };
+    Ok(args)
+}
+
+fn chart_values_args(store: &WorkspaceStore, values: &[PathBuf]) -> Result<Vec<String>> {
+    let mut args = Vec::new();
+    for values_file in values {
+        let path = resolve_workspace_path(&store.root, values_file.clone(), "chart values file")?;
+        if !path.is_file() {
+            bail!("chart values path is not a file: {}", path.display());
+        }
+        args.push("--values".to_owned());
+        args.push(path.to_string_lossy().into_owned());
+    }
+    Ok(args)
+}
+
+fn append_namespace(args: &mut Vec<String>, namespace: Option<&str>) {
+    if let Some(namespace) = namespace {
+        args.push("--namespace".to_owned());
+        args.push(namespace.to_owned());
     }
 }
 
@@ -1456,6 +2818,7 @@ fn run_infra(store: &WorkspaceStore, command: InfraCommand) -> Result<()> {
             Ok(())
         }
         InfraCommand::Start {
+            positional_services,
             runner: InfraRunner::Compose,
             profiles,
             services,
@@ -1465,6 +2828,7 @@ fn run_infra(store: &WorkspaceStore, command: InfraCommand) -> Result<()> {
                 bail!("--kube-context is only valid with --runner skaffold");
             }
             let profiles = selected_profiles(store, profiles)?;
+            let services = merge_services(positional_services, services);
             validate_services(store, &profiles, &services)?;
             let mut args = compose_args(store, &profiles)?;
             args.extend(["up".to_owned(), "-d".to_owned()]);
@@ -1472,25 +2836,19 @@ fn run_infra(store: &WorkspaceStore, command: InfraCommand) -> Result<()> {
             run_process("docker", &args, &store.root)
         }
         InfraCommand::Start {
+            positional_services,
             runner: InfraRunner::Skaffold,
             profiles,
             services,
             kube_context,
         } => {
+            let services = merge_services(positional_services, services);
             ensure_skaffold_args_empty(&profiles, &services)?;
-            run_process(
-                "skaffold",
-                &[
-                    "dev".to_owned(),
-                    "--filename".to_owned(),
-                    store.skaffold_file()?.to_string_lossy().into_owned(),
-                    "--kube-context".to_owned(),
-                    required_context(kube_context)?,
-                ],
-                &store.root,
-            )
+            let context = required_context(kube_context)?;
+            run_skaffold_action(store, "dev", Some(&context))
         }
         InfraCommand::Stop {
+            positional_services,
             runner: InfraRunner::Compose,
             profiles,
             services,
@@ -1501,6 +2859,7 @@ fn run_infra(store: &WorkspaceStore, command: InfraCommand) -> Result<()> {
                 bail!("--kube-context and --confirm-delete are only valid with --runner skaffold");
             }
             let profiles = selected_profiles(store, profiles)?;
+            let services = merge_services(positional_services, services);
             let services = if services.is_empty() {
                 services_for_profiles(store, &profiles)
             } else {
@@ -1516,27 +2875,40 @@ fn run_infra(store: &WorkspaceStore, command: InfraCommand) -> Result<()> {
             run_process("docker", &args, &store.root)
         }
         InfraCommand::Stop {
+            positional_services,
             runner: InfraRunner::Skaffold,
             profiles,
             services,
             kube_context,
             confirm_delete,
         } => {
+            let services = merge_services(positional_services, services);
             ensure_skaffold_args_empty(&profiles, &services)?;
             if !confirm_delete {
                 bail!("Skaffold stop deletes resources; pass --confirm-delete and --kube-context");
             }
-            run_process(
-                "skaffold",
-                &[
-                    "delete".to_owned(),
-                    "--filename".to_owned(),
-                    store.skaffold_file()?.to_string_lossy().into_owned(),
-                    "--kube-context".to_owned(),
-                    required_context(kube_context)?,
-                ],
-                &store.root,
-            )
+            let context = required_context(kube_context)?;
+            run_skaffold_action(store, "delete", Some(&context))
+        }
+        InfraCommand::Logs {
+            positional_services,
+            services,
+            profiles,
+            follow,
+            tail,
+        } => {
+            let profiles = selected_profiles(store, profiles)?;
+            let services = merge_services(positional_services, services);
+            validate_services(store, &profiles, &services)?;
+            let mut args = compose_args(store, &profiles)?;
+            args.push("logs".to_owned());
+            args.push("--tail".to_owned());
+            args.push(tail.to_string());
+            if follow {
+                args.push("--follow".to_owned());
+            }
+            args.extend(services);
+            run_process("docker", &args, &store.root)
         }
         InfraCommand::Status {
             runner: InfraRunner::Compose,
@@ -1559,19 +2931,19 @@ fn run_infra(store: &WorkspaceStore, command: InfraCommand) -> Result<()> {
             if !profiles.is_empty() {
                 bail!("--profile is only valid with --runner compose");
             }
-            run_process(
-                "kubectl",
-                &[
-                    "--context".to_owned(),
-                    required_context(kube_context)?,
-                    "get".to_owned(),
-                    "pods".to_owned(),
-                    "--all-namespaces".to_owned(),
-                ],
-                &store.root,
-            )
+            let context = required_context(kube_context)?;
+            run_kubectl_status(store, &context)
         }
     }
+}
+
+fn merge_services(positional: Vec<String>, options: Vec<String>) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    positional
+        .into_iter()
+        .chain(options)
+        .filter(|service| seen.insert(service.clone()))
+        .collect()
 }
 
 fn selected_profiles(store: &WorkspaceStore, requested: Vec<String>) -> Result<Vec<String>> {
@@ -2144,6 +3516,10 @@ fn default_config_path() -> PathBuf {
 }
 
 fn default_workspace_template_path() -> PathBuf {
+    default_user_ws_directory().join(".ws.toml")
+}
+
+fn default_user_ws_directory() -> PathBuf {
     let home = if cfg!(target_os = "windows") {
         env::var_os("USERPROFILE").or_else(|| env::var_os("HOME"))
     } else {
@@ -2151,7 +3527,23 @@ fn default_workspace_template_path() -> PathBuf {
     }
     .map(PathBuf::from)
     .unwrap_or_else(|| PathBuf::from("."));
-    home.join(".ws").join(".ws.toml")
+    home.join(".ws")
+}
+
+fn load_global_workspace_manifest() -> Result<Option<WorkspaceManifest>> {
+    let path = default_workspace_template_path();
+    let contents = match fs::read_to_string(&path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!("failed to read global workspace config {}", path.display())
+            });
+        }
+    };
+    let manifest = toml::from_str(&contents)
+        .with_context(|| format!("failed to parse global workspace config {}", path.display()))?;
+    Ok(Some(manifest))
 }
 
 #[cfg(test)]
@@ -2167,17 +3559,35 @@ mod tests {
         assert!(root_help.contains("info"));
         assert!(root_help.contains("workspace"));
         assert!(root_help.contains("infra"));
+        assert!(root_help.contains("ci"));
+        assert!(root_help.contains("skaffold"));
+        assert!(root_help.contains("chart"));
         assert!(root_help.contains("component"));
         assert!(root_help.contains("deploy"));
         assert!(root_help.contains("config"));
         assert!(root_help.contains("init"));
+        assert!(root_help.contains("list"));
         assert!(root_help.contains("module"));
+        assert!(root_help.contains("plugin"));
         assert!(root_help.contains("--max-memory-mib"));
         assert!(root_help.contains("-w, --workspace"));
 
         for (name, commands) in [
             ("workspace", &["list", "build", "start"][..]),
-            ("infra", &["info", "start", "stop", "status"][..]),
+            ("infra", &["info", "start", "stop", "logs", "status"][..]),
+            ("ci", &["list", "terraform", "ansible", "sonarqube"][..]),
+            ("skaffold", &["build", "dev", "run", "delete", "status"][..]),
+            (
+                "chart",
+                &[
+                    "lint",
+                    "template",
+                    "install",
+                    "upgrade",
+                    "uninstall",
+                    "status",
+                ][..],
+            ),
             ("component", &["list", "run"][..]),
         ] {
             let subcommand = root.find_subcommand_mut(name).unwrap();
@@ -2211,7 +3621,7 @@ mod tests {
         let cli =
             Cli::try_parse_from(["ws", "-w", "workspace-a", "component", "run", "api", "lint"])
                 .unwrap();
-        assert_eq!(cli.workspace, Some(PathBuf::from("workspace-a")));
+        assert_eq!(cli.workspace, Some(Some(PathBuf::from("workspace-a"))));
         assert!(matches!(
             cli.command,
             Command::Component {
@@ -2236,6 +3646,209 @@ mod tests {
             Cli::try_parse_from(["ws", "--workspace-profile", "staging", "component", "list"])
                 .unwrap();
         assert_eq!(cli.profile.as_deref(), Some("staging"));
+
+        let cli = Cli::try_parse_from(["ws", "list", "--workspace", "workspace-a"]).unwrap();
+        assert_eq!(cli.workspace, Some(Some(PathBuf::from("workspace-a"))));
+        assert!(matches!(cli.command, Command::List { json: false, .. }));
+
+        let cli = Cli::try_parse_from(["ws", "list", "-w", "workspace-b"]).unwrap();
+        assert_eq!(cli.workspace, Some(Some(PathBuf::from("workspace-b"))));
+        assert!(matches!(cli.command, Command::List { json: false, .. }));
+
+        let cli = Cli::try_parse_from(["ws", "workspace", "list", "-w", "workspace-c"]).unwrap();
+        assert_eq!(cli.workspace, Some(Some(PathBuf::from("workspace-c"))));
+
+        let cli = Cli::try_parse_from(["ws", "list", "plugin", "--json"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::List {
+                command: Some(ListCommand::Plugin { json: true }),
+                json: false
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["ws", "plugin", "install", "infra", "--latest"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Plugin {
+                command: PluginCommand::Install {
+                    name,
+                    latest: true,
+                    version: None,
+                    ..
+                }
+            } if name == "infra"
+        ));
+
+        let cli = Cli::try_parse_from([
+            "ws",
+            "plugin",
+            "install",
+            "external-tool",
+            "--repo",
+            "example/tools",
+            "--version",
+            "v1.2.3",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Plugin {
+                command: PluginCommand::Install {
+                    name,
+                    repository: Some(repository),
+                    latest: false,
+                    version: Some(version),
+                }
+            } if name == "external-tool" && repository == "example/tools" && version == "v1.2.3"
+        ));
+
+        let cli = Cli::try_parse_from(["ws", "external-tool", "status"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::External(arguments)
+                if arguments == ["external-tool", "status"].map(OsString::from)
+        ));
+    }
+
+    #[test]
+    fn workspace_list_uses_registered_name_or_directory_name() {
+        let directory = tempfile::tempdir().unwrap();
+        let registered = directory.path().join("registered-root");
+        let unregistered = directory.path().join("local-root");
+        fs::create_dir_all(&registered).unwrap();
+        fs::create_dir_all(&unregistered).unwrap();
+        let mut config = Config::default();
+        config.workspace_profiles.insert(
+            "dev".to_owned(),
+            WorkspaceProfile {
+                path: registered.clone(),
+            },
+        );
+        config.active_profile = Some("dev".to_owned());
+
+        let registered_row = workspace_row_for_directory(&config, &registered).unwrap();
+        assert_eq!(registered_row.name, "dev");
+        assert_eq!(registered_row.folder, registered.canonicalize().unwrap());
+
+        let unregistered_row = workspace_row_for_directory(&config, &unregistered).unwrap();
+        assert_eq!(unregistered_row.name, "local-root");
+        assert_eq!(
+            unregistered_row.folder,
+            unregistered.canonicalize().unwrap()
+        );
+    }
+
+    #[test]
+    fn plugin_repositories_and_assets_use_release_contract() {
+        assert_eq!(
+            normalize_github_repository("https://github.com/example/tooling.git").unwrap(),
+            "example/tooling"
+        );
+        assert_eq!(
+            plugin_asset_name("infra").unwrap(),
+            format!("ws-plugin-infra-{}", plugin_target_triple().unwrap())
+                + if cfg!(windows) { ".exe" } else { "" }
+        );
+        assert!(normalize_github_repository("https://example.com/owner/repo").is_err());
+        assert!(validate_plugin_name("../escape").is_err());
+        assert!(validate_plugin_version("../latest").is_err());
+        assert!(validate_plugin_version("..").is_err());
+    }
+
+    #[test]
+    fn cli_parses_ci_skaffold_chart_and_infrastructure_commands() {
+        let cli = Cli::try_parse_from([
+            "ws",
+            "-w",
+            "platform",
+            "ci",
+            "terraform",
+            "plan",
+            "--",
+            "-var-file=dev.tfvars",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Ci {
+                command: CiCommand::Terraform { action, args }
+            } if action == "plan" && args == ["-var-file=dev.tfvars"]
+        ));
+
+        let cli = Cli::try_parse_from([
+            "ws",
+            "infra",
+            "up",
+            "postgres",
+            "redis",
+            "--profile",
+            "local",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Infra {
+                command: InfraCommand::Start {
+                    positional_services,
+                    profiles,
+                    ..
+                }
+            } if positional_services == ["postgres", "redis"] && profiles == ["local"]
+        ));
+
+        let cli = Cli::try_parse_from(["ws", "skaffold", "dev", "-c", "minikube"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Skaffold {
+                command: SkaffoldCommand::Dev { kube_context }
+            } if kube_context == "minikube"
+        ));
+
+        let cli = Cli::try_parse_from([
+            "ws", "infra", "logs", "rabbitmq", "-f", "-n", "50", "-p", "local",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Infra {
+                command: InfraCommand::Logs {
+                    positional_services,
+                    follow: true,
+                    tail: 50,
+                    profiles,
+                    ..
+                }
+            } if positional_services == ["rabbitmq"] && profiles == ["local"]
+        ));
+
+        let cli = Cli::try_parse_from([
+            "ws",
+            "chart",
+            "install",
+            "platform",
+            "-c",
+            "staging",
+            "-n",
+            "platform",
+            "-f",
+            "values/staging.yaml",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Chart {
+                command: ChartCommand::Install {
+                    release,
+                    kube_context,
+                    namespace,
+                    values,
+                }
+            } if release == "platform"
+                && kube_context == "staging"
+                && namespace.as_deref() == Some("platform")
+                && values == [PathBuf::from("values/staging.yaml")]
+        ));
     }
 
     #[test]
@@ -2408,7 +4021,12 @@ chart_directory = "charts"
         let root = directory.path();
         fs::create_dir_all(root.join("apps/web")).unwrap();
         fs::create_dir_all(root.join("apps/api")).unwrap();
+        fs::create_dir_all(root.join("infra/terraform")).unwrap();
+        fs::create_dir_all(root.join("infra/ansible")).unwrap();
+        fs::create_dir_all(root.join("infra/sonarqube")).unwrap();
         fs::create_dir_all(root.join("charts")).unwrap();
+        fs::create_dir_all(root.join("values")).unwrap();
+        fs::write(root.join("values/dev.yaml"), "replicaCount: 1\n").unwrap();
         fs::write(root.join("compose.yaml"), "services: {}\n").unwrap();
         fs::write(
             root.join("skaffold.yaml"),
@@ -2437,6 +4055,25 @@ default_profiles = ["infra"]
 
 [infra.compose_profiles]
 infra = ["postgres", "redis"]
+
+[ci.terraform]
+path = "infra/terraform"
+
+[ci.terraform.commands]
+validate = ["terraform", "validate"]
+plan = ["terraform", "plan", "-input=false"]
+
+[ci.ansible]
+path = "infra/ansible"
+
+[ci.ansible.commands]
+lint = ["ansible-lint"]
+
+[ci.sonarqube]
+path = "infra/sonarqube"
+
+[ci.sonarqube.commands]
+scan = ["sonar-scanner"]
 "#,
         )
         .unwrap();
@@ -2444,11 +4081,36 @@ infra = ["postgres", "redis"]
         let store = WorkspaceStore::load(Some(root.to_path_buf()), None, None).unwrap();
         assert!(store.compose_file.ends_with("compose.yaml"));
         assert!(store.skaffold_file.ends_with("skaffold.yaml"));
+        assert_eq!(
+            skaffold_args(&store, "dev", Some("minikube")).unwrap(),
+            [
+                "dev",
+                "--filename",
+                store.skaffold_file().unwrap().to_str().unwrap(),
+                "--kube-context",
+                "minikube",
+            ]
+        );
         assert_eq!(store.manifest.workspace.targets["frontend"][0].name, "web");
         assert_eq!(
             store.manifest.workspace.components["api"].actions["lint"],
             ["cargo", "clippy", "--all-targets", "--all-features"]
         );
+        let terraform = store.manifest.ci.get("terraform").unwrap();
+        assert_eq!(terraform.path, PathBuf::from("infra/terraform"));
+        assert_eq!(
+            terraform.commands["plan"],
+            ["terraform", "plan", "-input=false"]
+        );
+        let (program, args) = configured_program_and_args(
+            &terraform.commands["plan"],
+            &["-var-file=dev.tfvars".to_owned()],
+            "ci.terraform.commands.plan",
+        )
+        .unwrap();
+        assert_eq!(program, "terraform");
+        assert_eq!(args, ["plan", "-input=false", "-var-file=dev.tfvars"]);
+        assert_eq!(ci_items(&store).unwrap().as_array().unwrap().len(), 3);
         run_component(&store, "api", ComponentAction::Version).unwrap();
         assert_eq!(
             selected_profiles(&store, Vec::new()).unwrap(),
@@ -2459,12 +4121,178 @@ infra = ["postgres", "redis"]
     }
 
     #[test]
+    fn global_workspace_config_overrides_shared_infrastructure_and_ci_defaults() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        for path in [
+            "local",
+            "local/chart",
+            "local/terraform",
+            "local/web",
+            "local/api",
+            "shared",
+            "shared/chart",
+            "shared/terraform",
+            "shared/web",
+            "shared/api",
+        ] {
+            fs::create_dir_all(root.join(path)).unwrap();
+        }
+        for file in [
+            "local/compose.yaml",
+            "local/skaffold.yaml",
+            "shared/compose.yaml",
+            "shared/skaffold.yaml",
+        ] {
+            fs::write(root.join(file), "services: {}\n").unwrap();
+        }
+        fs::write(
+            root.join(WORKSPACE_MANIFEST),
+            r#"
+[workspace.targets]
+frontend = [{ name = "local", path = "local/web" }]
+
+[workspace.components.api]
+path = "local/api"
+
+[infra]
+compose_file = "local/compose.yaml"
+skaffold_file = "local/skaffold.yaml"
+chart_directory = "local/chart"
+
+[ci.terraform]
+path = "local/terraform"
+
+[ci.terraform.commands]
+plan = ["terraform", "plan"]
+"#,
+        )
+        .unwrap();
+        let global: WorkspaceManifest = toml::from_str(
+            r#"
+[workspace.targets]
+frontend = [{ name = "shared", path = "shared/web" }]
+
+[workspace.components.api]
+path = "shared/api"
+
+[infra]
+compose_file = "shared/compose.yaml"
+skaffold_file = "shared/skaffold.yaml"
+chart_directory = "shared/chart"
+default_profiles = ["shared"]
+
+[infra.compose_profiles]
+shared = ["postgres", "redis"]
+
+[ci.terraform]
+path = "shared/terraform"
+
+[ci.terraform.commands]
+plan = ["terraform", "plan", "-input=false"]
+"#,
+        )
+        .unwrap();
+
+        let store = WorkspaceStore::load_with_global_manifest(
+            Some(root.to_path_buf()),
+            None,
+            None,
+            Some(&global),
+        )
+        .unwrap();
+        assert_eq!(
+            store.manifest.workspace.targets["frontend"][0].name,
+            "shared"
+        );
+        assert_eq!(
+            store.manifest.workspace.components["api"].path,
+            PathBuf::from("shared/api")
+        );
+        assert!(store.compose_file.ends_with("shared/compose.yaml"));
+        assert!(store.skaffold_file.ends_with("shared/skaffold.yaml"));
+        assert!(store.chart_directory().unwrap().ends_with("shared/chart"));
+        assert_eq!(selected_profiles(&store, Vec::new()).unwrap(), ["shared"]);
+        assert_eq!(
+            store.manifest.infra.compose_profiles["shared"],
+            ["postgres", "redis"]
+        );
+        let terraform = store.manifest.ci.get("terraform").unwrap();
+        assert_eq!(terraform.path, PathBuf::from("shared/terraform"));
+        assert_eq!(
+            terraform.commands["plan"],
+            ["terraform", "plan", "-input=false"]
+        );
+    }
+
+    #[test]
     fn skaffold_deployment_requires_explicit_context() {
         assert!(required_context(None).is_err());
         assert_eq!(
             required_context(Some("minikube".to_owned())).unwrap(),
             "minikube"
         );
+    }
+
+    #[test]
+    fn chart_commands_use_the_workspace_chart_and_explicit_safe_flags() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        fs::create_dir_all(root.join("charts/platform")).unwrap();
+        fs::create_dir_all(root.join("values")).unwrap();
+        fs::write(root.join("compose.yaml"), "services: {}\n").unwrap();
+        fs::write(root.join("skaffold.yaml"), "kind: Config\n").unwrap();
+        fs::write(root.join("values/dev.yaml"), "replicaCount: 1\n").unwrap();
+        fs::write(
+            root.join(WORKSPACE_MANIFEST),
+            r#"
+[infra]
+compose_file = "compose.yaml"
+skaffold_file = "skaffold.yaml"
+chart_directory = "charts/platform"
+"#,
+        )
+        .unwrap();
+        let store = WorkspaceStore::load(Some(root.to_path_buf()), None, None).unwrap();
+
+        let args = chart_args(
+            &store,
+            ChartCommand::Install {
+                release: "platform".to_owned(),
+                kube_context: "staging".to_owned(),
+                namespace: Some("platform".to_owned()),
+                values: vec![PathBuf::from("values/dev.yaml")],
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            args,
+            [
+                "upgrade",
+                "--install",
+                "platform",
+                store.root.join("charts/platform").to_str().unwrap(),
+                "--kube-context",
+                "staging",
+                "--namespace",
+                "platform",
+                "--create-namespace",
+                "--values",
+                store.root.join("values/dev.yaml").to_str().unwrap(),
+            ]
+        );
+
+        let error = chart_args(
+            &store,
+            ChartCommand::Uninstall {
+                release: "platform".to_owned(),
+                kube_context: "staging".to_owned(),
+                namespace: None,
+                confirm_delete: false,
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("--confirm-delete"));
     }
 
     #[test]

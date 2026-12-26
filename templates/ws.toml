@@ -1,4 +1,41 @@
-# Workspace targets and component actions are configured below.
+# Shared defaults in this file apply to every selected workspace.
+# Relative paths are resolved from that workspace's root.
+# The workspace root's ws.toml can provide fallback settings.
 [workspace]
 # Add project targets under [workspace.targets].
-# Add component actions under [workspace.components.<name>].
+# Add project component actions under [workspace.components.<name>].
+
+# Example local services:
+#
+# [infra]
+# compose_file = "infra/docker-compose.yaml"
+# skaffold_file = "skaffold.yaml"
+# chart_directory = "chart/platform"
+# default_profiles = ["data"]
+#
+# [infra.compose_profiles]
+# data = ["postgres", "mariadb", "redis", "rabbitmq"]
+# quality = ["sonarqube"]
+#
+# [ci.terraform]
+# path = "infra/terraform"
+#
+# [ci.terraform.commands]
+# fmt = ["terraform", "fmt", "-check"]
+# validate = ["terraform", "validate"]
+# plan = ["terraform", "plan", "-input=false"]
+# apply = ["terraform", "apply"]
+#
+# [ci.ansible]
+# path = "infra/ansible"
+#
+# [ci.ansible.commands]
+# lint = ["ansible-lint"]
+# syntax = ["ansible-playbook", "site.yml", "--syntax-check"]
+# check = ["ansible-playbook", "site.yml", "--check"]
+#
+# [ci.sonarqube]
+# path = "."
+#
+# [ci.sonarqube.commands]
+# scan = ["sonar-scanner"]

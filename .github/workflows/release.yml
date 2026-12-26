@@ -46,6 +46,10 @@ jobs:
         shell: bash
         run: |
           mkdir -p dist
+          for plugin in workspace infra skaffold; do
+            cargo build --release --locked --target "${{ matrix.target }}" --bin ws-plugin --features "plugin-${plugin}"
+            cp "target/${{ matrix.target }}/release/ws-plugin" "dist/ws-plugin-${plugin}-${{ matrix.target }}"
+          done
           cp templates/ws.toml "target/${{ matrix.target }}/release/ws.toml"
           tar -czf "dist/ws-${{ matrix.target }}.tar.gz" \
             -C "target/${{ matrix.target }}/release" ws ws.toml
@@ -54,6 +58,12 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path dist -Force | Out-Null
+          foreach ($plugin in @("workspace", "infra", "skaffold")) {
+            cargo build --release --locked --target "${{ matrix.target }}" --bin ws-plugin --features "plugin-$plugin"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Copy-Item -LiteralPath "target/${{ matrix.target }}/release/ws-plugin.exe" `
+              -Destination "dist/ws-plugin-$plugin-${{ matrix.target }}.exe"
+          }
           Copy-Item -LiteralPath templates/ws.toml `
             -Destination "target/${{ matrix.target }}/release/ws.toml"
           Compress-Archive `
@@ -94,7 +104,7 @@ jobs:
       - name: Create checksums
         run: |
           cd dist
-          sha256sum *.tar.gz *.zip > SHA256SUMS
+          sha256sum *.tar.gz *.zip ws-plugin-* > SHA256SUMS
       - name: Publish release assets
         env:
           GH_TOKEN: ${{ github.token }}
