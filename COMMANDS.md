@@ -1,8 +1,8 @@
 # `ws` command reference
 
 This reference lists the commands currently implemented by `ws`, grouped by
-configuration, agent catalog, workspace, infrastructure, component, and
-module/plugin areas.
+configuration, agent catalog, workspace, infrastructure, CI, Skaffold, charts,
+components, and module/plugin areas.
 
 ```text
 ws [GLOBAL OPTIONS] <COMMAND>
@@ -17,16 +17,18 @@ These options are accepted for all command groups:
 | `--config <PATH>` | TOML file | User settings, workspace profiles, and module/plugin state. Defaults to the platform-specific user config path described below. |
 | `--agent-home <PATH>` | Directory | Override the local reusable agent/reference catalog directory. |
 | `--max-memory-mib <MIB>` | MiB | Maximum combined memory estimate for enabled modules. Defaults to `1024`. |
-| `-w`, `--workspace <DIR>` | Directory | Select one workspace root for this invocation. |
+| `-w`, `--workspace [DIR]` | Directory | Select a workspace root. Only `ws list` accepts the option without a directory. |
 | `--workspace-profile <NAME>` | Profile name | Select one registered workspace profile for this invocation, overriding the active profile. |
 | `--all-workspaces` | — | Explicitly run the command for every registered workspace profile. Cannot be combined with `--workspace` or `--workspace-profile`. |
-| `--compose-file <PATH>` | Path | Override `infra.compose_file` from `ws.toml`. |
-| `--skaffold-file <PATH>` | Path | Override `infra.skaffold_file` from `ws.toml`. |
+| `--compose-file <PATH>` | Path | Override `infra.compose_file` from the shared config or `ws.toml`. |
+| `--skaffold-file <PATH>` | Path | Override `infra.skaffold_file` from the shared config or `ws.toml`. |
 
 Options with values may be written as `--option value` or `--option=value`.
 Other than `-w` for `--workspace`, the CLI does not define short aliases for
 these configurable options. Use `-h`/`--help` for command help; `-V`/`--version`
 shows the version at the top-level CLI.
+The global workspace option can appear before or after the command, for
+example `ws list -w ./platform` or `ws -w ./platform list`.
 
 Normal commands target only one workspace: an explicit `--workspace` or
 `--workspace-profile`, otherwise the active profile selected by
@@ -34,7 +36,7 @@ Normal commands target only one workspace: an explicit `--workspace` or
 `--workspace-profile` are mutually exclusive. `--all-workspaces` is the
 explicit batch mode. Batch commands run sequentially, continue after
 per-workspace failures, and exit unsuccessfully after reporting them. Duplicate
-profile paths are run only once. For JSON list commands, one workspace returns
+profile paths are run only once. For workspace-content JSON list commands, one workspace returns
 an array; multiple workspaces return an array of objects with `workspace` and
 `items` fields.
 
@@ -43,13 +45,19 @@ an array; multiple workspaces return an array of objects with `workspace` and
 | Command | Description |
 | --- | --- |
 | `ws info` | Show CLI usage, global options, command groups, and nested help. |
+| `ws list [--workspace\|-w] [--json]` | List registered workspace names and root folders. With a directory, show that workspace. |
+| `ws list plugin [--json]` | List installed plugins, versions and enabled state. |
+| `ws plugin ...` | Install, enable, disable, list and uninstall plugins. |
 | `ws init` | Create a starter `ws.toml` in the selected workspace; never overwrites an existing manifest. |
 | `ws config profile ...` | Register workspaces and list, show, select, or remove named profiles. |
 | `ws workspace ...` | List, build, or start configured workspace projects. |
-| `ws infra ...` | Inspect and manage Compose services or run the Skaffold pipeline. |
+| `ws infra ...` | Start, stop, inspect, and read logs for configured Compose services. |
+| `ws ci ...` | Run configured Terraform, Ansible, and SonarQube commands. |
+| `ws skaffold ...` | Build, develop, deploy, delete, or inspect a Skaffold pipeline. |
+| `ws chart ...` | Lint, render, install, upgrade, uninstall, or inspect a Helm release. |
 | `ws component ...` | List workspace components and run their configured lifecycle or quality actions. |
 | `ws deploy <NAME>` | Run the named component's configured deploy action. |
-| `ws agent ...` | Generate, edit, validate, import, and install portable agent profiles. |
+| `ws agent ...` | Alias for `ws ai agent ...`; requires the AI plugin. |
 | `ws module ...` | Inspect and configure built-in modules and plugin modules. |
 | `ws help [COMMAND]` | Show help for the CLI or a command. The same help is available with `--help`. |
 
@@ -71,6 +79,8 @@ operate on only that one workspace:
 ws config profile add dev ./platform-dev
 ws config profile add prod ./platform-prod
 ws config profile list
+ws list --workspace
+ws list -w
 ws config profile use dev
 ws component list
 ws --workspace-profile prod component list
@@ -98,6 +108,9 @@ selected by `--config` or its platform default. Profiles store canonical
 workspace directory paths. `ws config profile add` requires an existing
 directory; run `ws init` to create its manifest. `ws config profile remove`
 also clears the active selection if it removes that profile.
+`ws list -w DIR` displays that directory as one row. A matching registered
+profile supplies the name (the active profile takes precedence); otherwise
+the directory's final path component is used. It does not register the directory.
 
 The workspace-specific portion of that TOML config looks like:
 
@@ -111,8 +124,50 @@ path = "/absolute/path/to/platform-dev"
 path = "/absolute/path/to/platform-prod"
 ```
 
+## Plugins
+
+The base installation has no installed plugins. Install the first-party
+workspace, infra, and Skaffold plugins separately; their release assets must
+exist in the corresponding tagged `WeenSpace/ws-cli` release:
+
+```sh
+ws list plugin
+ws plugin install workspace --latest
+ws plugin install infra --version v1.2.3
+ws plugin install skaffold --latest
+ws plugin install ai --latest
+ws plugin install example --repo OWNER/REPO --latest
+ws plugin disable infra
+ws plugin enable infra
+ws plugin uninstall infra
+```
+
+`--latest` and `--version` are mutually exclusive and one is required. `ai`
+uses the `WeenSpace/ws-ai` repository; it becomes installable only after an
+appropriate release is published there. Other names require `--repo OWNER/REPO`
+(or a GitHub HTTPS repository URL). Installation uses `curl` and public GitHub
+Release assets named `ws-plugin-<name>-<target>` (`.exe` on Windows), and
+requires the asset's GitHub-provided SHA-256 digest. The digest detects a
+download mismatch; it is not an independent publisher signature. Only install
+plugins from publishers you trust: plugin executables run with your user
+permissions and are not sandboxed. Binaries are stored under
+`~/.ws/plugins/<config-id>/<name>/<version>/`, isolated per config path;
+metadata is in the user config. Reinstalling
+an existing version with different content fails. Installation enables the
+plugin; disabling preserves it, and uninstall removes its plugin directory.
+`ws list plugin --json` and `ws plugin list --json` return installed plugins.
+
+External plugins are invoked as `ws <plugin-name> <args...>`; their executable
+receives arguments after the plugin name directly, not through a shell.
+Explicit global options parsed before the plugin name are forwarded before
+those arguments. First-party workspace, infra and Skaffold plugins use the
+existing typed command syntax. Help describes their syntax even before they are
+installed. The separate `ws module` worker-metadata system is not the plugin
+installer.
+
 ## Agent catalog commands
 
+Install the AI plugin first. `ws agent ...` is an alias for `ws ai agent ...`.
 The agent catalog stores portable Markdown profiles and imported reference
 folders in the platform's user data directory. Use `--agent-home <PATH>` to
 override it. Catalog operations do not require a selected workspace; `agent
@@ -155,9 +210,40 @@ installs one Claude subagent. Existing files and directories are never
 overwritten; the Codex `AGENTS.md` target therefore requires an empty destination
 workspace or a manually chosen workflow to merge instructions.
 
+## AI plugin
+
+The local standalone source in `plugins/ws-ai/` is prepared for the separate
+`WeenSpace/ws-ai` repository; it is not published by this repository's release
+workflow. Once published and installed, `ws ai agent ...` provides the agent
+catalog commands above; `ws agent ...` remains available as an alias and also
+requires the AI plugin.
+`ws ai skill` and `ws ai rule` support `list`, `add <NAME> <SOURCE>`, and
+`copy <NAME> --target <claude|codex|copilot|gemini|cursor>`. `--catalog DIR`
+overrides their local catalog. Copy uses `-w DIR`, `--workspace-profile`, the
+active profile, or the current directory; `--all-workspaces` selects all.
+
+```sh
+ws ai skill add reviewing ./review-skill
+ws -w ./platform ai skill copy reviewing --target copilot
+ws ai rule add testing ./testing.md
+ws -w ./platform ai rule copy testing --target cursor
+ws ai agent generate principal-reviewer --industry software --role reviewer
+```
+
+Skills are directories containing `SKILL.md`; additional files are copied
+unchanged. Rules are plain Markdown without frontmatter. Skill destinations are
+`.claude/skills`, `.agents/skills`, `.github/skills`, `.gemini/skills`, and
+`.cursor/skills`, respectively. Rules use `.claude/rules`, `AGENTS.md`,
+`.github/instructions`, `GEMINI.md`, and `.cursor/rules`, respectively.
+Existing destination files or skill directories are never overwritten.
+Codex and Gemini rule exports target one root instruction file and therefore
+require manual merging if that file already exists. Agent export semantics
+differ between tools as described above; rules and prompt commands are not
+delegated agents.
+
 ## Workspace commands
 
-Workspace commands load `<workspace-root>/ws.toml`. The manifest declares
+Install the `workspace` plugin first. Workspace commands load `<workspace-root>/ws.toml`. The manifest declares
 target/project names, paths, build and start commands, infrastructure file
 locations, profiles, and services. Infrastructure file paths are only
 required for commands that use them.
@@ -176,21 +262,128 @@ line arguments.
 
 ## Infrastructure commands
 
-Infrastructure commands use the `[infra]` settings in `ws.toml`. The global
-`--compose-file` and `--skaffold-file` options override their corresponding
-manifest paths.
+Install the `infra` plugin first. Infrastructure commands use Compose paths, profiles, and service mappings
+from `~/.ws/.ws.toml`. Relative paths are resolved from the selected workspace
+root. Workspace-local `ws.toml` provides fallback settings. The global
+`--compose-file` option overrides the Compose path.
 
 | Command | Options | Description |
 | --- | --- | --- |
 | `ws infra info` | — | Show workspace, Compose, Skaffold, chart, and Compose profile/service information. |
-| `ws infra start` | `--runner <compose\|skaffold>` (default `compose`); repeatable `--profile <PROFILE>`; repeatable `--service <SERVICE>`; `--kube-context <CONTEXT>` | Start selected Compose services in the background, or run the Skaffold development pipeline. |
-| `ws infra stop` | `--runner <compose\|skaffold>` (default `compose`); repeatable `--profile <PROFILE>`; repeatable `--service <SERVICE>`; `--kube-context <CONTEXT>`; `--confirm-delete` | Stop Compose services, or delete the Skaffold deployment. Skaffold mode requires both `--confirm-delete` and `--kube-context`. |
-| `ws infra status` | `--runner <compose\|skaffold>` (default `compose`); repeatable `--profile <PROFILE>`; `--kube-context <CONTEXT>` | Show Compose service status, or Kubernetes pod status for the selected context. |
+| `ws infra start` / `ws infra up` | `[SERVICE...]`; repeatable `-p, --profile <PROFILE>`; repeatable `-s, --service <SERVICE>`; `--runner <compose\|skaffold>` | Start selected Compose services in the background. `up` is the short form. Skaffold mode starts `skaffold dev` and requires `-c, --kube-context`. |
+| `ws infra stop` / `ws infra down` | `[SERVICE...]`; repeatable `-p, --profile <PROFILE>`; repeatable `-s, --service <SERVICE>`; `--runner <compose\|skaffold>`; `-c, --kube-context <CONTEXT>`; `--confirm-delete` | Stop Compose services without deleting their data. `down` is an alias for this safe stop operation. Skaffold mode deletes resources and requires both `--confirm-delete` and a context. |
+| `ws infra status` | `--runner <compose\|skaffold>` (default `compose`); repeatable `-p, --profile <PROFILE>`; `-c, --kube-context <CONTEXT>` | Show Compose service status, or Kubernetes pod status for the selected context. |
+| `ws infra logs [SERVICE...]` | repeatable `-p, --profile <PROFILE>`; repeatable `-s, --service <SERVICE>`; `-f, --follow`; `-n, --tail <LINES>` (default `100`) | Show Compose logs; optionally follow them. |
 
-Compose profiles and their services are declared in `ws.toml`. If no profile is
-specified, `infra.default_profiles` is used. `--profile` and `--service` apply
-only to the Compose runner; Skaffold/Kubernetes operations require an explicit
-context.
+Compose profiles and service names are declared in `[infra.compose_profiles]`.
+If no profile is specified, `infra.default_profiles` is used. Service names
+are Compose service IDs; they are not hard-coded by `ws`, so a workspace can
+use `postgres`, `mariadb`, `redis`, `rabbitmq`, or its own names.
+
+Example shared infrastructure settings:
+
+```toml
+[infra]
+compose_file = "infra/compose.yaml"
+skaffold_file = "skaffold.yaml"
+chart_directory = "charts/platform"
+default_profiles = ["data"]
+
+[infra.compose_profiles]
+data = ["postgres", "mariadb", "redis", "rabbitmq"]
+quality = ["sonarqube"]
+```
+
+```sh
+ws --workspace ./platform infra up postgres redis
+ws --workspace ./platform infra status --profile data
+ws --workspace ./platform infra logs rabbitmq --follow
+ws --workspace ./platform infra down postgres
+```
+
+## CI tool commands
+
+CI tool mappings live in the shared `~/.ws/.ws.toml`. Each tool has a
+workspace-relative `path` and named `commands`; global mappings take precedence
+over a same-named workspace-local mapping. `ws` runs the configured argv
+directly, without a shell. Extra tool arguments must follow `--` and are
+appended to the configured arguments.
+
+| Command | Description |
+| --- | --- |
+| `ws ci list [--json]` | Show configured CI tools, working directories, and command names. |
+| `ws ci terraform <ACTION> [-- ARGS...]` | Run a configured Terraform command such as `fmt`, `validate`, `plan`, or `apply`. |
+| `ws ci ansible <ACTION> [-- ARGS...]` | Run a configured Ansible command such as `lint`, `syntax`, `check`, or `playbook`. |
+| `ws ci sonarqube <ACTION> [-- ARGS...]` | Run a configured SonarQube command such as `scan`. |
+
+Example shared user config:
+
+```toml
+[ci.terraform]
+path = "infra/terraform"
+
+[ci.terraform.commands]
+fmt = ["terraform", "fmt", "-check"]
+init = ["terraform", "init", "-input=false"]
+validate = ["terraform", "validate"]
+plan = ["terraform", "plan", "-input=false"]
+apply = ["terraform", "apply"]
+
+[ci.ansible]
+path = "infra/ansible"
+
+[ci.ansible.commands]
+lint = ["ansible-lint"]
+syntax = ["ansible-playbook", "site.yml", "--syntax-check"]
+check = ["ansible-playbook", "site.yml", "--check"]
+
+[ci.sonarqube]
+path = "."
+
+[ci.sonarqube.commands]
+scan = ["sonar-scanner"]
+```
+
+For example, `ws ci terraform plan -- -var-file=env/dev.tfvars` runs the
+configured `terraform plan -input=false` and appends the selected var-file.
+`apply` remains an explicit command and may use Terraform's normal approval
+prompt. Keep credentials out of TOML; use the relevant tool's environment or
+secret provider.
+
+## Skaffold commands
+
+Skaffold uses `infra.skaffold_file` from the shared user config or the
+workspace-local fallback. The global `--skaffold-file` option overrides it.
+
+| Command | Description |
+| --- | --- |
+| `ws skaffold build` | Build all configured artifacts. |
+| `ws skaffold dev --kube-context <CONTEXT>` | Start the development loop; `-c` is the short alias. |
+| `ws skaffold run --kube-context <CONTEXT>` | Deploy the pipeline once; `-c` is the short alias. |
+| `ws skaffold status --kube-context <CONTEXT>` | List pods in the selected context; `-c` is the short alias. |
+| `ws skaffold delete --kube-context <CONTEXT> --confirm-delete` | Delete deployed resources. Confirmation and context are required; `-c` is the context alias. |
+
+All Skaffold commands support the standard `-w`/`--workspace`,
+`--workspace-profile`, and explicit `--all-workspaces` selection.
+
+## Helm chart commands
+
+Helm uses `infra.chart_directory` from the shared user config or the
+workspace-local fallback. Values files are resolved relative to the selected
+workspace root.
+
+| Command | Description |
+| --- | --- |
+| `ws chart lint [--values <FILE>]` | Lint the configured chart. Repeat values options to layer files; `-f` is the short alias. |
+| `ws chart template <RELEASE> [--namespace <NAME>] [--values <FILE>]` | Render locally without connecting to a cluster. Short aliases: `-n`, `-f`. |
+| `ws chart install <RELEASE> --kube-context <CONTEXT> [--namespace <NAME>] [--values <FILE>]` | Install idempotently using `helm upgrade --install`; creates a supplied namespace if needed. Short aliases: `-c`, `-n`, `-f`. |
+| `ws chart upgrade <RELEASE> --kube-context <CONTEXT> [--namespace <NAME>] [--values <FILE>]` | Upgrade an existing release. Short aliases: `-c`, `-n`, `-f`. |
+| `ws chart status <RELEASE> --kube-context <CONTEXT> [--namespace <NAME>]` | Show a release's status. Short aliases: `-c`, `-n`. |
+| `ws chart uninstall <RELEASE> --kube-context <CONTEXT> --confirm-delete [--namespace <NAME>]` | Remove a release; explicit confirmation is required. Short aliases: `-c`, `-n`. |
+
+Every cluster operation requires a context so the CLI does not silently use
+the current Kubernetes context. These commands also support workspace
+selection and explicit `--all-workspaces`.
 
 ## Component commands
 
@@ -286,9 +479,10 @@ Configure only actions appropriate to the project; actions not present in
 `ws.toml` fail with an explicit message. Use `ws component list` to inspect
 what is configured.
 
-## Modules and plugins
+## Worker module metadata
 
-The module command family operates on both built-in modules and plugin modules:
+The module command family operates on built-in and custom worker metadata.
+These entries are separate from installable executable plugins:
 
 | Command | Options / arguments | Description |
 | --- | --- | --- |
@@ -308,9 +502,9 @@ The built-in module catalog is:
 | `risk-finding` | Module: `asset-discovery`. |
 | `risk-prioritization` | Module: `risk-finding`. |
 
-Plugin modules are additional names under `[modules.<name>]` in the module
-configuration file. They use the same `ws module` commands; there are no
-plugin-specific subcommands in the current CLI. Plugin metadata fields include
+Custom module entries are additional names under `[modules.<name>]` in the
+module configuration file. They use the same `ws module` commands and do not
+install an executable. Metadata fields include
 `version`, `description`, `required_tools`, `dependencies`, `schemas`, and
 `default_memory_mib`. Their runtime state also includes `enabled`,
 `memory_mib`, and `concurrency`.
@@ -328,11 +522,14 @@ separate from the workspace manifest.
 
 ## Workspace manifest example
 
-The filename recognized by the current CLI is **`ws.toml`** in the workspace
-root; `.ws.toml` is not auto-detected. Workspace and infrastructure definitions
-must currently be stored in this manifest. Command-line options select the
-workspace root or override the Compose/Skaffold paths; they cannot replace the
-manifest's project, target, profile, or service definitions.
+The project manifest is **`ws.toml`** in each workspace root; a root-level
+`.ws.toml` is not auto-detected. It stores workspace targets and components
+and may provide fallback infrastructure and CI settings. The shared
+`~/.ws/.ws.toml` is loaded automatically; its same-named workspace targets and
+components and its non-empty infrastructure settings and configured CI tools
+override local entries. Relative paths in both files resolve from the selected
+workspace root. Command-line options select the workspace or override the
+Compose/Skaffold paths.
 
 ```toml
 [workspace.targets]
@@ -349,6 +546,13 @@ default_profiles = ["infra"]
 [infra.compose_profiles]
 infra = ["postgres", "redis"]
 cloud-aws = ["localstack"]
+
+[ci.terraform]
+path = "infra/terraform"
+
+[ci.terraform.commands]
+validate = ["terraform", "validate"]
+plan = ["terraform", "plan"]
 ```
 
 Example workspace selection and path overrides:
@@ -361,6 +565,9 @@ ws --all-workspaces workspace list
 ws --workspace ./platform --compose-file ./compose.dev.yaml infra start --profile infra
 ws --workspace ./platform --skaffold-file ./skaffold.dev.yaml infra start \
   --runner skaffold --kube-context minikube
+ws --workspace ./platform ci terraform plan -- -var-file=env/dev.tfvars
+ws --workspace-profile prod chart status platform --kube-context production
+ws --all-workspaces infra status
 ```
 
 ## Plugin configuration example
@@ -394,7 +601,10 @@ check; they are not runtime process limits.
 ```sh
 ws --help
 ws workspace --help
-ws infra start --help
+ws infra up --help
+ws ci terraform --help
+ws skaffold --help
+ws chart --help
 ws component run --help
 ws module tune --help
 ws info

@@ -1,6 +1,6 @@
 [package]
 name = "ws-cli"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Cross-platform workspace and component workflow manager"
@@ -9,10 +9,23 @@ description = "Cross-platform workspace and component workflow manager"
 name = "ws"
 path = "src/main.rs"
 
+[[bin]]
+name = "ws-plugin"
+path = "src/plugin.rs"
+required-features = ["plugin-build"]
+test = false
+
+[features]
+plugin-build = []
+plugin-workspace = ["plugin-build"]
+plugin-infra = ["plugin-build"]
+plugin-skaffold = ["plugin-build"]
+
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 tempfile = "3"
 toml = "0.8"
